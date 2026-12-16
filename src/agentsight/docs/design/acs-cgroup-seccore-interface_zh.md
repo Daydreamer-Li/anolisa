@@ -2,7 +2,7 @@
 
 > 本地源码接口为外层 v5 + cgroup 子协议 v2，采用精简登记和单 Binding 新版本新 ID。v1 不能静默按 v2 解释；旧 PID 命令保持兼容。**成功样例用于契约校验，不是整条执行/恢复链路已完成的证明。** 当前实现限制见 §9。
 >
-> 当前实现状态仅在 §9 记录。源码基线为 ANOLISA `1b09964d0f40510f4f1854f612ca8200b03e1906` 之上的 `feature/sight/cgroup-file-guard` 工作树改动，尚未提交或发布。原实施计划文件未修改。
+> 当前实现状态仅在 §9 记录。源码基线为 ANOLISA `1b09964d0f40510f4f1854f612ca8200b03e1906` 之上的 `feature/sight/cgroup-file-guard` 工作树改动；初始预览代码已以 `7fcfaa210` 提交到个人 fork，后续源码增量以本节说明为准，未发布。原实施计划文件未修改。
 >
 > 约定：字段、命令、成功类型及下述生命周期语义是双方实现依据；不能因阶段进度修改返回含义。后续不兼容变更须提升 cgroup 子协议版本，不静默改变已部署契约。
 
@@ -85,6 +85,8 @@ SecCore 可按预设返回并行开发完整流程：能力检查 → 注册容�
           "directory_tree_delete_protection": true,
           "file_read_protection": false,
           "ordinary_write_protection": false,
+          "file_syscall_read_protection": true,
+          "file_syscall_write_protection": true,
           "include_descendants": true,
           "directory_tree": false,
           "pinned_restart_recovery": false,
@@ -98,7 +100,7 @@ SecCore 可按预设返回并行开发完整流程：能力检查 → 注册容�
 }
 ```
 
-此样例支持精确文件、同挂载目录树的仅删除策略和工作进程重启；目录的完整读写能力仍关闭。含读写、跨挂载或整个sidecar恢复要求不能据此视为已支持。按请求操作逐项核验能力，不仅看kernel_enforcement。Rust Result 的 Ok / Err 区分大小写。
+此样例支持精确文件、同挂载目录树的仅删除策略、显式file_syscalls普通读写和工作进程重启；完整读写能力仍关闭。普通读写须选择coverage_mode=file_syscalls并校验对应新能力；跨挂载、已有映射、全部异步入口或整个sidecar恢复不能据此视为已支持。按请求操作逐项核验能力，不仅看kernel_enforcement。Rust Result 的 Ok / Err 区分大小写。
 
 ## 3. 操作清单
 
@@ -202,6 +204,7 @@ Pod/容器归属来自可信接入链路，不要求普通控制请求重复提�
 | `policy_id` / `policy_revision` | string，必填，去空白后非空，≤256 字节，无控制字符；不比较版本大小。新cgroup请求不接受agent_id |
 | `file_view_generation` | 可选非零u64，填写时校验，省略由可信提供者取得，实际值在target中返回 |
 | `expected_generation` | integer，必填，u32：`0..=4294967295`；除相同成功请求的幂等重试外，必须匹配登记的最新代际 |
+| `coverage_mode` | 可选string，`full`（默认）或`file_syscalls`；未知值拒绝。缺省不降低原完整保证 |
 | `policy_mode` | string，必填，固定 `enforce` |
 | `file_protection_policy.version` | integer，必填，固定 1 |
 | `file_protection_policy.topology_mode` | string，必填，固定 `static_at_apply` |
@@ -211,6 +214,10 @@ Pod/容器归属来自可信接入链路，不要求普通控制请求重复提�
 | 每项 `protections` | object，`delete`、`ordinary_write` 必填 boolean，`read` 可省略（默认 false）；至少一项为 true |
 | 每项 `exclusions` | array，必填，0–64 项；无排除项时发送 `[]` |
 | 排除项 `path` / `kind` | path 同上；kind 固定为 `exact_entry` 或 `directory_subtree`，均必填 |
+
+普通读写联调：在上面的params中显式加`"coverage_mode":"file_syscalls"`，把protections改为`{"read":true,"ordinary_write":true,"delete":false}`。对应的file_syscall_read_protection/file_syscall_write_protection须为true。覆盖普通文件open、read/pread/readv、write/pwrite/writev、追加、O_TRUNC及truncate/ftruncate，包括策略安装前已打开的FD；目录枚举和无关属性操作不按内容读写拒绝。新建目录中的普通文件按运行时边界判断。旧服务端不认识新字段时拒绝，不能回退成另一种模式。
+
+file_syscalls不承诺已有内存映射、全部异步入口、提交前已授权的在途操作；对应gaps在状态中返回。full模式包含读写仍返回unsupported_environment，不因新增能力自动放开。内核可能同时限制部分新映射入口，但不等于完整映射保证。
 
 `protections` 中 true 表示禁止对应操作，不是授予权限。`ordinary_write` 不代表所有内容修改方式都能覆盖。未知字段（包括 `policy_dsl`、`root_pid`、`file_resolution`、`fd_index`）拒绝解析。
 
@@ -256,7 +263,7 @@ Pod/容器归属来自可信接入链路，不要求普通控制请求重复提�
 }
 ```
 
-状态字段全部必填；target 必须回传完整登记，绑定 ID、策略 ID/revision 和代际必须对应本请求。普通更新仍返回 binding，代际在成功提交后才推进。审计不可用单独报告，不改变已确认的内核拦截；只有审计缺口不能把整个防护伪报为失败或要求解绑。
+状态增加coverage_mode：file_syscalls请求必须返回同值；旧full响应可省略，省略按full解释。除此之外，状态字段全部必填；target 必须回传完整登记，绑定 ID、策略 ID/revision 和代际必须对应本请求。普通更新仍返回 binding，代际在成功提交后才推进。审计不可用单独报告，不改变已确认的内核拦截；只有审计缺口不能把整个防护伪报为失败或要求解绑。
 
 | state | policy_committed | coverage_ready | 含义与客户端处理 |
 | --- | --- | --- | --- |
@@ -278,16 +285,17 @@ coverage_ready 表示本次所需文件范围与执行入口已经核验，不�
 | `kernel_enforcement` / `include_descendants` | boolean | 内核拒绝是否联通，并自动涵盖已有与后续子 cgroup |
 | `exact_file_delete_protection` | boolean，缺省false | 受信精确文件的提交后删除授权可拒绝 |
 | `directory_tree_delete_protection` | boolean，缺省false | 同挂载目录删除、新目录项、精确名称及已有子树排除，不隐含目录读写/动态挂载 |
-| `file_read_protection` / `ordinary_write_protection` | boolean，缺省false | 读/写是否具备完整准入；当前均false，请求包含对应位即拒绝 |
+| `file_read_protection` / `ordinary_write_protection` | boolean，缺省false | 完整读/写准入；当前均false，full请求包含对应位即拒绝 |
+| `file_syscall_read_protection` / `file_syscall_write_protection` | boolean，缺省false | 显式file_syscalls的普通读/写及截断保证，不代表已有映射或全部异步入口 |
 | `directory_tree` | boolean | 是否支持完整目录树、新文件、排除项和视图校验 |
 | `pinned_restart_recovery` | boolean | 完整退出恢复保证；当前false，不能由局部pin或进程重启推导为true |
 | `enforcer_restart_recovery` | boolean，缺省false | Sight持有进程存活时，enforcer工作进程重启保留原执行核心与登记；不代表整个sidecar恢复 |
 | `audit_ready` | boolean | 审计通道可用性，独立于执行 |
 | `gaps` | array of string | 缺少或不支持的能力原因；为空表示此能力查询没有已知缺口 |
 
-本期不冻结业务，只覆盖工作进程重启。仅删除apply需目标/文件/内核/后代、exact_file_delete_protection和enforcer_restart_recovery；含读写要求还需相应能力，当前缺失时明确拒绝，不能只凭恢复字段标READY。仅删除目录需directory_tree_delete_protection；审计按业务要求核验，整个sidecar恢复仍不支持。服务端独立校验。
+本期不冻结业务，只覆盖工作进程重启。仅删除apply需目标/文件/内核/后代、exact_file_delete_protection和enforcer_restart_recovery；含读写要求必须按coverage_mode核验对应能力；file_syscalls只对声明的普通调用范围标READY，full缺能力时仍拒绝，不能只凭恢复字段标READY。仅删除目录需directory_tree_delete_protection；审计按业务要求核验，整个sidecar恢复仍不支持。服务端独立校验。
 
-持续语义：控制断连不解绑；Sight持有进程保存唯一执行核心，监督enforcer工作进程，经私有socketpair转发请求。工作进程重启保留登记/终态；持有进程、整个sidecar或内核退出不在本期恢复范围，不另起空执行器冒充恢复。文件/任务视图和已有映射无法安全确认时拒绝apply。
+持续语义：控制断连不解绑；Sight持有进程保存唯一执行核心，监督enforcer工作进程，经私有socketpair转发请求。工作进程重启保留登记/终态；持有进程、整个sidecar或内核退出不在本期恢复范围，不另起空执行器冒充恢复。文件视图未知时拒绝apply；full读写的映射准入不完整时拒绝。file_syscalls不提供映射保证，也不把无锁扫描当作安全证明。
 
 `list_bindings` 的目标成功空列表如下；非空时 data 中每项完整使用上面的 BindingStatus，不只返回 ID：
 
@@ -415,20 +423,23 @@ release_cgroup_target 只接收 registration_id，存在活动策略时返回 bi
 
 本节描述实际进度，不改变 §1–§8 的目标契约：
 
+- 未知根登记可刷新同路径可信部署配置，无需重启持有者或工作进程。完整核验后仅增加新根，禁止刷新trusted_uid/pin_directory或已有实例/视图；删除配置旧项不解绑，已释放登记不复活，八根上限包含持有者保留的历史根。畸形JSON、宽权限/链接配置、重复目标及视图替换失败保持旧策略。5.10上BPF/PERFMON、NoNewPrivs=1对照的扩展精确删除/新目标接入v1/v2各91项通过。
+
 - 七种请求、客户端及UDS分发已升级为子协议v2，登记为三个必填身份字段和可选层级，apply不接受agent_id，可选核验文件视图版本。旧PID默认行为不变。
 - 显式设置AGENTSIGHT_CGROUP_CONFIG时，Sight持有进程初始化唯一CgroupRuntime，enforcer工作进程使用原UDS并经父子私有socketpair转发。可信配置逐对象核验，显式trusted_uid、独占持有锁、最多八个并发请求，不启用serve。
 - v1/v2持有者模式各22项通过。仅删除策略的真实UDS闭环各61项通过：apply返回enforced，普通删除及测试的io_uring UNLINKAT（含强制异步）返回EPERM；非目标放行、失败保旧、新版本新ID、迟到旧解绑、丢回执对账、40层后代、活动策略下工作进程重启及显式撤销均验证。
 - 受限UID0持有者仅BPF/PERFMON、NoNewPrivs=1的v1/v2对照各61项通过，工作进程重启保持该能力组合；未使用SYS_ADMIN/SYS_PTRACE。该共享测试机上两cap配置在64MiB memlock下仍加载失败，预设不限上限后通过；不是生产默认、不是内存预分配，也不证明64MiB足够。
-- 读写无冻结准入仍未完成，请求中包含read/ordinary_write整份返回unsupported_environment，不改变旧删除策略。目录读写、复杂挂载、任意异步入口、整个sidecar恢复及ACS真实拦截仍未验收。enforcer_restart_recovery不等于完整恢复。
+- 显式file_syscalls普通读写在当前5.10的v1/v2各100项通过，包含真正销毁旧根并在同路径重建、旧身份拒绝/新身份重新保护、已有FD、截断无副作用、目录新文件/排除、目录枚举/元数据允许、非目标放行、更新/迟到旧解绑、丢回执、worker重启和新容器接入。仅BPF/PERFMON、NoNewPrivs=1，memlock沿用显式测试条件；未冻结业务。已有映射读写仍可成功是明确缺口复现，不当作完整防护通过。
+- 完整读写无冻结准入仍未完成，full请求包含read/ordinary_write整份返回unsupported_environment，不改变旧策略。完整目录读写、复杂挂载、任意异步入口、整个sidecar恢复及ACS真实拦截仍未验收。enforcer_restart_recovery不等于完整恢复。
 - 目录删除的原生UDS在5.10上v1/v2各38项通过：已有/新文件、精确名称与已有子树排除、同inode别名不豁免、重叠目标、稳定根/祖先拒绝改名、异步UNLINKAT、更新/旧解绑及重启。根销毁后查询降级，仍可显式解绑，不使用缓存enforced欺骗调用方。
 - 新增names map按真实父目录身份+名称匹配，trees value增加祖先锚点；旧pinned ABI明确拒绝，不静默清场复用。此前47项组件报告属于名称排除扩展前的历史验证，不当作当前原生完整性证据。
 - 本机5.10的v1精确文件与预检102项已验证；v2统一树的精确文件与冻结任务预检104项及实际内核FD注册已验证。不支持同执行实例混用两种层级。计数包含允许对照和缺口复现，不代表全部安全入口已覆盖。
 - maps/links私有pin与真实对象引用仍由Sight负责，SecCore长期FD托管实验已移除。复杂挂载/排除、已有映射及异步入口预检、持久状态/安全回收、完整审计和ACS BPF-LSM仍待验收。
 - 预检明确拒绝局部PID namespace、内核读取失败、非法掩码、空显式对象集合和超预算计数；v2按实际冻结位及cgroup完成标志核验。检测器通过不代表提交期间冻结租约已接通。
-- 私有bpffs核验对象后接管通过27项：事务/代际及真实文件分配身份不符时拒绝，恢复不改内核策略，新Sight取得引用后旧持有者退出仍防护。元数据持久化和异常退出间隙保活尚未完成，完整恢复能力仍为false。
+- 私有bpffs核验对象后接管扩展为30项，含缺少新截断钩子时拒绝且保留原拒绝行为：事务/代际及真实文件分配身份不符时拒绝，恢复不改内核策略，新Sight取得引用后旧持有者退出仍防护。元数据持久化和异常退出间隙保活尚未完成，完整恢复能力仍为false。
 - 十一份JSON按真实协议类型解析。空闲debug双进程RSS合计约13.3MiB，PSS合计约5.9MiB；此前五个BPF map报告bytes_memlock共839680字节，仅为历史记账量；当前增加names map及trees祖先锚点，不能继续当作新布局内存占用。尚未测满策略容量或ACS，不作为生产内存保证，也不是64MiB预分配。
 
-原生接线配置：version=1、trusted_uid、targets（每项target为可信发现链路的完整内部CgroupTarget，directory/view为部署侧可访问的绝对路径），可选pin_directory。配置必须是本进程拥有、无其他用户权限、单链接普通文件，最大32KiB；目标最多八项。pin_directory必须是部署侧准备的私有空bpffs目录，不自动挂载/清理；本期进程级持有不要求SecCore长期保留FD。仅删除精确文件apply已接通；读写所需的完整无冻结准入缺失时仍明确拒绝。
+原生接线配置：version=1、trusted_uid、targets（每项target为可信发现链路的完整内部CgroupTarget，directory/view为部署侧可访问的绝对路径），可选pin_directory。配置必须是本进程拥有、无其他用户权限、单链接普通文件，最大32KiB；目标最多八项。pin_directory必须是部署侧准备的私有空bpffs目录，不自动挂载/清理；本期进程级持有不要求SecCore长期保留FD。默认仅删除及显式file_syscalls普通读写apply已接通；full读写所需的完整无冻结准入缺失时仍明确拒绝。新增inode_setattr只检查内容尺寸，不拒绝无关属性；旧pins缺少新钩子时拒绝接管，不清场。
 
 从 `src/agentsight/` 执行接口测试，无需 BPF 加载权限：
 

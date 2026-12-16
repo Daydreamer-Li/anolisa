@@ -184,8 +184,8 @@ Host PID backend, HTTP routes and attested release build are unchanged. The cgro
 subprotocol is now version 2 over v5 UDS/NDJSON, with minimal registration, optional
 level validation and single-binding version replacement. An explicit
 AGENTSIGHT_CGROUP_CONFIG wires verified container views through the existing UDS;
-exact-file deletion now has a native apply path; read/write requests still fail
-closed without complete mapping admission. Registration/query/release alone is
+deletion and explicit file_syscalls read/write have native apply paths; full
+read/write requests still fail closed without complete mapping admission. Registration/query/release alone is
 not READY. This is not full ACS acceptance.
 
 ### Implemented and verified
@@ -405,6 +405,20 @@ directory_tree/read/write capabilities remain false. Nonfreezing read/write
 mapping admission remains incomplete, not all gaps resolved. Whole-sidecar
 recovery stays outside this stage.
 
+### New-root trusted configuration refresh
+
+Unknown-root registration rereads the private deployment configuration at the same path, fully verifies it and adds new roots only. It does not restart the core, holder or worker, or change the control protocol. Known registration retries verify retained objects independently of new configuration errors. Refresh cannot change trusted_uid/pin_directory or an existing instance/view; omitted roots are not detached, and released registration cannot be revived. Roots and references are not reused; the eight-root limit includes historical roots and does not provide unlimited container lifecycle support.
+
+On 5.10 with only BPF/PERFMON and NoNewPrivs=1, extended native exact-deletion fixtures passed 91 checks each for v1/v2: new-container registration/apply, independent root protection, malformed configuration/view replacement retaining old rules, worker restart retaining both states, and explicit detach/release. No business freezing or long-lived SecCore FD keeper was introduced; complete read/write admission remains incomplete.
+
+### Explicit ordinary-file read/write profile
+
+CgroupPolicyRequest and Binding status add coverage_mode: full remains the default, while file_syscalls is explicit. The new file_syscall_read_protection/file_syscall_write_protection capabilities describe ordinary file content operations; the existing full read/write flags stay false. Missing or unknown modes never opt in implicitly. READY must match the request's mode, identity and generation, with mapping/async/in-flight gaps retained.
+
+On native 5.10, v1/v2 each passed 100 UDS checks with only BPF/PERFMON and NoNewPrivs=1: ordinary opens, reads/writes, pread/readv/pwrite/writev through existing FDs, O_TRUNC and truncation, independent read/write masks, metadata/listing allows, same-mount directory exclusions/new files, failed updates, old-detach isolation, worker restart and actual old-root destruction/same-path recreation with new-container refresh. Existing readable/writable mappings remain usable as an explicit gap reproduction, not a full security guarantee. The added inode_setattr hook checks ATTR_SIZE only; 30 takeover checks verify rejection of pins missing this hook without clearing them or losing old protection.
+
+Directory file_syscalls rules use runtime boundaries, not static inode rules that could override name exclusions. Existing hard-link topology still rejects preparation. A bounded observation uses five samples of 200 unprotected reads, includes Python loop overhead and does not establish production performance or zero overhead.
+
 ### Boundaries and ownership
 
 **Remaining AgentSight work:** complete exclusion/mount-view classification;
@@ -440,6 +454,8 @@ sudo python3 crates/agentsight-enforcer/tests/cgroup_delete_native_live.py targe
 sudo python3 crates/agentsight-enforcer/tests/cgroup_delete_native_live.py target/debug/agentsight-enforcer --v2
 sudo python3 crates/agentsight-enforcer/tests/cgroup_directory_native_live.py target/debug/agentsight-enforcer
 sudo python3 crates/agentsight-enforcer/tests/cgroup_directory_native_live.py target/debug/agentsight-enforcer --v2
+sudo python3 crates/agentsight-enforcer/tests/cgroup_syscall_native_live.py target/debug/agentsight-enforcer
+sudo python3 crates/agentsight-enforcer/tests/cgroup_syscall_native_live.py target/debug/agentsight-enforcer --v2
 ```
 
 Rebuild that feature-specific binary before live tests. Do not concurrently build

@@ -91,8 +91,8 @@ ACS 接入能力。仅启用 `cgroup-file-guard` feature 时，`agentsight-enfor
 `cgroup_file_guard`。Host PID 后端、HTTP 路由和 attested 发布构建不变。
 现有 v5 UDS/NDJSON 的 `cgroup` 子协议升级为2，采用精简登记、可选层级及
 单Binding版本替换。显式设置AGENTSIGHT_CGROUP_CONFIG可接入已核验容器视图，
-与旧PID复用UDS入口；精确文件仅删除已接通原生apply，读写所需完整映射准入
-缺失时仍明确拒绝。登记/查询/释放可用不等于READY，尚不满足ACS完整防护验收。
+与旧PID复用UDS入口；删除和显式file_syscalls普通读写已接通原生apply，full读写
+所需完整映射准入缺失时仍明确拒绝。登记/查询/释放可用不等于READY，尚不满足ACS完整防护验收。
 
 ### 已实现并验证
 
@@ -254,6 +254,20 @@ SIGHT_NATIVE_MEMLOCK_BYTES=unlimited。
 明确区分仅删除能力，完整directory_tree/read/write能力仍false；读写无冻结映射
 准入未解决，不能宣称全部缺口已完成。整个sidecar恢复仍不在本期范围。
 
+### 可信配置的新目标刷新
+
+未知根登记时，持有者重新读取同路径私有部署配置，完整核验后只增加新根；不重启执行核心、持有者或工作进程，不修改控制协议。已知登记仍核验保留对象，不因新配置错误而失去幂等查询。刷新不能改变trusted_uid/pin_directory、已有实例身份或文件视图；删除配置旧项不解绑，释放旧登记后也不复活。旧根及引用不复用，八根上限包括历史根，不构成无限容器生命周期保证。
+
+5.10的仅BPF/PERFMON、NoNewPrivs=1条件下，扩展原生精确删除v1/v2各91项通过，包括新容器登记/apply、两目标互不影响、错误配置/视图替换保旧、工作进程重启后保留新旧状态，以及显式解绑/释放。未冻结业务，没有新增SecCore长期FD托管；完整读写准入仍未解决。
+
+### 显式普通文件读写模式
+
+CgroupPolicyRequest及Binding状态新增coverage_mode：默认full不变，file_syscalls须显式选择。新增file_syscall_read_protection/file_syscall_write_protection表示普通文件内容操作，原完整读写能力仍false。省略或未知模式不会自动降级。READY须匹配请求模式、身份和代际，映射/异步/在途操作缺口保留。
+
+5.10原生UDS的v1/v2各100项通过，持有者仅BPF/PERFMON、NoNewPrivs=1：普通打开/读写、已有FD的pread/readv/pwrite/writev、O_TRUNC及截断、独立读写位、元数据/目录枚举允许、同挂载目录排除/新文件、失败保旧、旧解绑隔离、worker重启、旧根真实销毁/同路径重建及新容器刷新。已有可读/可写映射仍能访问属于明确缺口复现，不是完整安全保证。新增inode_setattr只检查ATTR_SIZE，扩展30项接管验证旧pins缺该钩子时拒绝且保留旧防护，不清场。
+
+file_syscalls目录只用运行时边界，不安装会抵消名称排除的静态inode规则；已有硬链接拓扑仍拒绝准备。小规模观察使用五份样本、每份200次未保护文件读取，包含Python循环开销，不代表生产性能验收或零开销。
+
 ### 边界与责任归属
 
 AgentSight 尚待实现：完整目录排除项/挂载视图分类，已有映射预检，发布协议及
@@ -285,6 +299,8 @@ sudo python3 crates/agentsight-enforcer/tests/cgroup_delete_native_live.py targe
 sudo python3 crates/agentsight-enforcer/tests/cgroup_delete_native_live.py target/debug/agentsight-enforcer --v2
 sudo python3 crates/agentsight-enforcer/tests/cgroup_directory_native_live.py target/debug/agentsight-enforcer
 sudo python3 crates/agentsight-enforcer/tests/cgroup_directory_native_live.py target/debug/agentsight-enforcer --v2
+sudo python3 crates/agentsight-enforcer/tests/cgroup_syscall_native_live.py target/debug/agentsight-enforcer
+sudo python3 crates/agentsight-enforcer/tests/cgroup_syscall_native_live.py target/debug/agentsight-enforcer --v2
 ```
 
 真机测试前重建上述 feature 产物，不与无此 feature 的构建并行，以免覆盖同名二进制。
