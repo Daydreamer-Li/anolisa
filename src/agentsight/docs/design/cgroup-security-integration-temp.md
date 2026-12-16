@@ -2,7 +2,7 @@
 
 [中文版](cgroup-security-integration-temp_zh.md)
 
-> For integration testing on the personal fork's `feature/sight/cgroup-file-guard` branch, initial code commit `7fcfaa210`, with new-root configuration refresh described below. Not a release. Remove this temporary note and its Chinese companion before opening a PR; retain implementation code.
+> For integration testing on the personal fork's `feature/sight/cgroup-file-guard` branch, code/test baseline `eb92dc2dd`. Rebuild this commit or a newer branch revision; initial `7fcfaa210` lacks ordinary-read/write support. Not a release. Remove this temporary note and its Chinese companion before opening a PR; retain implementation code.
 
 ## 1. Integration scope
 

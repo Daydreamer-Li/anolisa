@@ -2,7 +2,7 @@
 
 [English](cgroup-security-integration-temp.md)
 
-> 仅供个人 fork 的 `feature/sight/cgroup-file-guard` 分支联调，初始代码提交 `7fcfaa210`，新目标配置刷新见下文。不是发布版；提 PR 前移除本临时文档及英文配套，不回退实现代码。
+> 仅供个人 fork 的 `feature/sight/cgroup-file-guard` 分支联调，代码/测试基线 `eb92dc2dd`。请使用该提交或本分支更新版本并重新构建；初始 `7fcfaa210` 不含普通读写扩展。不是发布版；提 PR 前移除本临时文档及英文配套，不回退实现代码。
 
 ## 1. 本次可联调范围
 
