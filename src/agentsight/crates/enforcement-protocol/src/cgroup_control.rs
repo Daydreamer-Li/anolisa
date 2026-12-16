@@ -12,6 +12,23 @@ use crate::{
 /// cgroup 子协议版本；外层仍使用 enforcement-protocol v5。
 pub const CGROUP_CONTROL_VERSION: u16 = 2;
 
+/// 调用方明确选择的覆盖范围，不通过丢弃操作位降低完整策略的语义。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CgroupCoverageMode {
+    /// 原有完整范围；读写必须满足完整准入，否则拒绝。
+    #[default]
+    Full,
+    /// 普通文件调用；不保证已有映射、全部异步入口或此前已授权的在途操作。
+    FileSyscalls,
+}
+
+impl CgroupCoverageMode {
+    fn is_full(&self) -> bool {
+        *self == Self::Full
+    }
+}
+
 /// 独立子协议请求；旧服务端拒绝未知 cgroup 命令而不是回退 PID。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,6 +87,9 @@ pub struct CgroupPolicyRequest {
     pub policy_revision: String,
     /// 首次为 0，其后为已确认的有效代际。
     pub expected_generation: u32,
+    /// 覆盖范围必须显式选择；缺省保持原完整模式。
+    #[serde(default, skip_serializing_if = "CgroupCoverageMode::is_full")]
+    pub coverage_mode: CgroupCoverageMode,
     /// 首版只接受 enforce，不通过观察模式假装拒绝操作。
     pub policy_mode: PolicyMode,
     /// 复用结构化文件策略 schema，策略能力必须单独协商。
@@ -110,6 +130,10 @@ pub struct CgroupCapabilities {
     pub file_read_protection: bool,
     /// 普通写保护已具备完整准入；没有此能力不得丢弃ordinary_write位。
     pub ordinary_write_protection: bool,
+    /// 显式file_syscalls模式的普通文件内容读取，不承诺完整映射准入。
+    pub file_syscall_read_protection: bool,
+    /// 显式file_syscalls模式的普通内容写入及截断，不承诺全部异步入口。
+    pub file_syscall_write_protection: bool,
     /// 自动涵盖所有已有及后续后代。
     pub include_descendants: bool,
     /// 新建文件及排除项的完整目录树执行能力。
@@ -154,6 +178,9 @@ pub struct CgroupBindingStatus {
     pub policy_id: String,
     /// 当前策略版本。
     pub policy_revision: String,
+    /// READY只适用于本范围；旧响应缺省保持full。
+    #[serde(default, skip_serializing_if = "CgroupCoverageMode::is_full")]
+    pub coverage_mode: CgroupCoverageMode,
     /// 被新版本替换时记录确切新ID，旧解绑不会改变它。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by_binding_id: Option<Uuid>,

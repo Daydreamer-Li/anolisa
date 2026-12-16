@@ -12,6 +12,7 @@ fn policy() -> CgroupPolicyRequest {
         policy_revision: "revision-1".into(),
         expected_generation: 0,
         policy_mode: PolicyMode::Enforce,
+        coverage_mode: Default::default(),
         file_protection_policy: FileProtectionPolicy {
             version: 1,
             topology_mode: FileProtectionTopologyMode::StaticAtApply,
@@ -251,6 +252,66 @@ fn default_wire_capabilities_never_claim_enforcement() {
     assert!(!capabilities.directory_tree_delete_protection);
     assert!(!capabilities.file_read_protection);
     assert!(!capabilities.ordinary_write_protection);
+    assert!(!capabilities.file_syscall_read_protection);
+    assert!(!capabilities.file_syscall_write_protection);
+}
+
+#[test]
+fn coverage_mode_requires_explicit_opt_in_and_unknown_values_are_rejected() {
+    let original = policy();
+    let mut value = serde_json::to_value(&original).unwrap();
+    assert!(value.get("coverage_mode").is_none());
+    assert_eq!(
+        serde_json::from_value::<CgroupPolicyRequest>(value.clone())
+            .unwrap()
+            .coverage_mode,
+        CgroupCoverageMode::Full
+    );
+    value["coverage_mode"] = "file_syscalls".into();
+    let scoped: CgroupPolicyRequest = serde_json::from_value(value.clone()).unwrap();
+    scoped.validate().unwrap();
+    assert_eq!(scoped.coverage_mode, CgroupCoverageMode::FileSyscalls);
+    assert_eq!(
+        scoped.file_protection_policy,
+        original.file_protection_policy
+    );
+    assert_eq!(
+        serde_json::to_value(scoped).unwrap()["coverage_mode"],
+        "file_syscalls"
+    );
+    value["coverage_mode"] = "ignore_mappings".into();
+    assert!(serde_json::from_value::<CgroupPolicyRequest>(value).is_err());
+}
+
+#[test]
+fn binding_status_preserves_scope_without_changing_legacy_full_response() {
+    let document = include_str!("../../../docs/design/acs-cgroup-seccore-interface_zh.md");
+    let mut status = document
+        .split("```json\n")
+        .skip(1)
+        .find_map(|block| {
+            let json = block.split("\n```").next()?;
+            let reply: Response = serde_json::from_str(json).ok()?;
+            match reply.result.ok()? {
+                ResponseBody::Cgroup(CgroupResponse::Binding(status)) => Some(status),
+                _ => None,
+            }
+        })
+        .unwrap();
+    assert_eq!(status.coverage_mode, CgroupCoverageMode::Full);
+    assert!(
+        serde_json::to_value(&status)
+            .unwrap()
+            .get("coverage_mode")
+            .is_none()
+    );
+    status.coverage_mode = CgroupCoverageMode::FileSyscalls;
+    let value = serde_json::to_value(&status).unwrap();
+    assert_eq!(value["coverage_mode"], "file_syscalls");
+    assert_eq!(
+        serde_json::from_value::<CgroupBindingStatus>(value).unwrap(),
+        status
+    );
 }
 
 #[test]

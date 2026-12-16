@@ -37,7 +37,7 @@ pub(super) const MAP_ABI: [(&str, u32, u32); 6] = [
     ("names", 288, 8),
     ("errors", 4, 8),
 ];
-pub(super) const HOOKS: [&str; 11] = [
+pub(super) const HOOKS: [&str; 12] = [
     "cg_open",
     "cg_permission",
     "cg_ioctl",
@@ -49,6 +49,7 @@ pub(super) const HOOKS: [&str; 11] = [
     "cg_symlink",
     "cg_mmap",
     "cg_mprotect",
+    "cg_setattr",
 ];
 
 /// 核心执行失败；调用方不得将这些失败转换为保护就绪。

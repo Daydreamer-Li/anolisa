@@ -121,6 +121,7 @@ fn new_commands_are_reachable_but_never_create_fake_pid_bindings() {
             policy_revision: "revision-1".into(),
             expected_generation: 0,
             policy_mode: PolicyMode::Enforce,
+            coverage_mode: Default::default(),
             file_protection_policy: FileProtectionPolicy {
                 version: 1,
                 topology_mode: FileProtectionTopologyMode::StaticAtApply,

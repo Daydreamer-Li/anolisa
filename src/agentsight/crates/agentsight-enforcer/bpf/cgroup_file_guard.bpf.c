@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// cgroup v1 精确文件执行组件；独立于旧 PID/污点链路，未承诺目录树或异步覆盖。
+// cgroup文件执行组件；只保证声明范围，独立于旧PID/污点链路。
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
@@ -175,7 +175,15 @@ static __always_inline int check_entry(struct dentry *dentry, __u32 operation, s
 }
 static __always_inline int check_file(struct file *file, __u32 operation)
 {
-    return check_entry(BPF_CORE_READ(file, f_path.dentry), operation, current_subject());
+    struct subject policy = current_subject();
+    if (!policy.domain || !operation) return 0;
+    struct dentry *entry = BPF_CORE_READ(file, f_path.dentry);
+    struct inode *inode = BPF_CORE_READ(entry, d_inode);
+    __u16 mode = 0;
+    if (!inode || BPF_CORE_READ_INTO(&mode, inode, i_mode)) return -EPERM;
+    // 内容读写只针对普通文件，不能把目录枚举、管道或控制伪文件当成文件内容。
+    if ((mode & 0170000) != 0100000) return 0;
+    return check_entry(entry, operation, policy);
 }
 SEC("lsm/file_open")
 int BPF_PROG(cg_open, struct file *file, int ret)
@@ -198,7 +206,13 @@ int BPF_PROG(cg_ioctl, struct file *file, unsigned int cmd, unsigned long arg, i
 {
     if (ret) return ret;
     // FS_IOC_SETVERSION及compat变体可改变inode代际，不能允许目标借此绕过身份键。
-    if (cmd == 0x40087602U || cmd == 0x40047602U) return check_file(file, READ | WRITE | DELETE);
+    if (cmd == 0x40087602U || cmd == 0x40047602U) {
+        struct subject policy = current_subject();
+        struct dentry *entry = BPF_CORE_READ(file, f_path.dentry);
+        // 目录边界及祖先也使用分配代际，不能通过只检查普通文件放过目录SETVERSION。
+        int denied = check_anchor(entry, policy);
+        return denied ? denied : check_entry(entry, READ | WRITE | DELETE, policy);
+    }
     return 0;
 }
 SEC("lsm/path_unlink")
@@ -220,6 +234,22 @@ int BPF_PROG(cg_truncate, const struct path *path, int ret)
 {
     if (ret) return ret;
     return check_entry(BPF_CORE_READ(path, dentry), WRITE, current_subject());
+}
+SEC("lsm/inode_setattr")
+int BPF_PROG(cg_setattr, struct dentry *entry, struct iattr *attr, int ret)
+{
+    if (ret) return ret;
+    // 只保护内容截断，不把chmod/chown等无关属性变更一并拒绝。
+    unsigned int valid = 0;
+    if (BPF_CORE_READ_INTO(&valid, attr, ia_valid)) return current_subject().domain ? -EPERM : 0;
+    if (!(valid & 8)) return 0; // ATTR_SIZE。
+    struct subject policy = current_subject();
+    if (!policy.domain) return 0;
+    struct inode *inode = BPF_CORE_READ(entry, d_inode);
+    __u16 mode = 0;
+    if (!inode || BPF_CORE_READ_INTO(&mode, inode, i_mode)) return -EPERM;
+    if ((mode & 0170000) != 0100000) return 0;
+    return check_entry(entry, WRITE, policy);
 }
 SEC("lsm/path_rename")
 int BPF_PROG(cg_rename, const struct path *old_dir, struct dentry *old_dentry,

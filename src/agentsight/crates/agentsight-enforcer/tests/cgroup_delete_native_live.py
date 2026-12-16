@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""真实UDS精确文件删除闭环；含读写/目录要求仍拒绝，不替代全场景验收。"""
+"""真实UDS精确删除、可信新容器配置刷新；完整读写准入仍拒绝。"""
 import importlib.util
 import ctypes
 import json
@@ -265,6 +265,93 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         record('lost_reply_reconciles_as_committed', value, 'Ok' in value and ready(body(value), third, 3))
         record('lost_reply_retry_does_not_increment', body(apply(third)), ready(body(apply(third)), third, 3))
         denied('lost_reply_does_not_rollback_protection')
+
+        # 只更新夹具自有的可信配置，不重启持有者，不改变已有目标或业务权限。
+        new_group = root / 'new-container'
+        new_group.mkdir()
+        new_target = dict(target, cgroup_id=str(new_group.stat().st_ino),
+                          registration_id=str(uuid.uuid4()), container_id='synthetic-recreated-instance')
+        old_object = {'target': target, 'directory': str(group), 'view': str(view)}
+        new_object = {'target': new_target, 'directory': str(new_group), 'view': str(view)}
+        new_register = {'command': 'register_cgroup_target', 'params': {
+            key: new_target[key] for key in ['kernel_boot_id', 'hierarchy', 'cgroup_id']}}
+        original_worker = pid()
+
+        def configure(objects, uid=None, pins=None, raw=None):
+            candidate = {'version': 1, 'trusted_uid': os.geteuid() if uid is None else uid, 'targets': objects}
+            if pins is not None:
+                candidate['pin_directory'] = pins
+            temporary = run / 'deployment.next'
+            temporary.write_text(json.dumps(candidate) if raw is None else raw)
+            temporary.chmod(0o600)
+            os.replace(str(temporary), str(config))
+
+        value = call(new_register)
+        record('unprovided_new_container_rejected', value, value.get('Err', {}).get('code') == 'target_identity_unavailable')
+        denied('unprovided_new_container_retains_old_policy')
+        for field, uid, pins in [('trusted_uid', os.geteuid() + 1, None),
+                                 ('pin_directory', None, str(run / 'not-bpffs'))]:
+            configure([old_object, new_object], uid=uid, pins=pins)
+            value = call(new_register)
+            record('refresh_cannot_change_' + field, value, value.get('Err', {}).get('code') == 'registration_conflict')
+            denied('refresh_' + field + '_failure_keeps_old_policy')
+        configure([new_object], raw='{bad-json')
+        value = call(new_register)
+        record('malformed_refresh_rejected', value, value.get('Err', {}).get('code') == 'target_identity_unavailable')
+        record('known_registration_ignores_failed_refresh', body(call(register)), body(call(register)) == registered)
+        configure([old_object, new_object])
+        config.chmod(0o644)
+        value = call(new_register)
+        record('wide_permission_refresh_rejected', value, value.get('Err', {}).get('code') == 'target_identity_unavailable')
+        configure([old_object, new_object])
+        link_source = run / 'linked-deployment.json'
+        os.replace(str(config), str(link_source))
+        config.symlink_to(link_source)
+        value = call(new_register)
+        record('symlink_refresh_rejected', value, value.get('Err', {}).get('code') == 'target_identity_unavailable')
+        alternate_view = run / 'alternate-view'
+        alternate_view.mkdir()
+        configure([new_object, dict(old_object, view=str(alternate_view))])
+        value = call(new_register)
+        record('refresh_cannot_replace_old_view', value, value.get('Err', {}).get('code') == 'registration_conflict')
+        denied('view_refresh_failure_retains_old_protection')
+        configure([new_object, dict(old_object, target=dict(target, container_id='wrong-old-instance'))])
+        value = call(new_register)
+        record('refresh_cannot_replace_old_instance', value, value.get('Err', {}).get('code') == 'registration_conflict')
+        configure([new_object, new_object])
+        value = call(new_register)
+        record('duplicate_refresh_rejected', value, value.get('Err', {}).get('code') == 'target_identity_unavailable')
+        configure([new_object])
+        new_registered = body(call(new_register))
+        record('new_container_registered_without_holder_restart', new_registered,
+               new_registered['cgroup_id'] == new_target['cgroup_id']
+               and new_registered['registration_id'] != registered['registration_id'] and pid() == original_worker)
+        record('new_container_registration_idempotent', body(call(new_register)), body(call(new_register)) == new_registered)
+        record('omitted_old_configuration_keeps_registration', body(call(register)), body(call(register)) == registered)
+        new_policy = dict(policy('new-container-1', 0, ['control.txt']), registration_id=new_registered['registration_id'])
+        value = body(apply(new_policy))
+        record('new_container_policy_committed', value, ready(value, new_policy, 1))
+        value = actors[1].command({'action': 'migrate', 'group': str(new_group)})
+        record('actor_enters_new_container', value, value.get('ok'))
+        value = actors[1].command({'action': 'delete', 'file': 'control.txt', 'mode': 'fork'})
+        record('new_container_real_delete_denied', value, value.get('errno') == 1)
+        denied('configuration_omission_does_not_detach_old_policy')
+        restart()
+        record('new_container_binding_survives_worker_restart', body(get(new_policy)), ready(body(get(new_policy)), new_policy, 1))
+        record('old_container_binding_survives_refresh_restart', body(get(third)), ready(body(get(third)), third, 3))
+        value = actors[1].command({'action': 'delete', 'file': 'control.txt'})
+        record('new_container_delete_denied_after_restart', value, value.get('errno') == 1)
+        value = body(call({'command': 'detach_cgroup_file_policy', 'params': {
+            'registration_id': new_registered['registration_id'], 'binding_id': new_policy['binding_id'], 'expected_generation': 1}}))
+        record('new_container_explicit_detach', value, value['state'] == 'detached' and not value['policy_committed'])
+        value = actors[1].command({'action': 'delete', 'file': 'control.txt'})
+        record('new_container_detach_allows_delete', value, value.get('ok'))
+        value = call({'command': 'release_cgroup_target', 'params': {'registration_id': new_registered['registration_id']}})
+        record('new_container_registration_released', value, value.get('Ok', {}).get('data', {}).get('response') == 'released')
+        value = call(new_register)
+        record('refreshed_registration_cannot_resurrect_after_release', value, value.get('Err', {}).get('code') == 'target_stale')
+        denied('new_container_release_does_not_affect_old_policy')
+
         read_write = policy('4', 3, ['read.txt'])
         read_write['file_protection_policy']['targets'][0]['protections']['read'] = True
         value = apply(read_write)

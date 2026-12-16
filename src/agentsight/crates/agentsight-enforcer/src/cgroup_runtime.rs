@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use agentsight_enforcement_protocol::{
     CGROUP_CONTROL_VERSION, CgroupBindingState, CgroupBindingStatus, CgroupCapabilities,
-    CgroupHierarchy, CgroupOperation, CgroupPolicyRequest, CgroupRequest, CgroupResponse,
-    CgroupTarget, RemoteError,
+    CgroupCoverageMode, CgroupHierarchy, CgroupOperation, CgroupPolicyRequest, CgroupRequest,
+    CgroupResponse, CgroupTarget, RemoteError,
 };
 use uuid::Uuid;
 
@@ -36,7 +36,7 @@ pub trait CgroupProvider: Send {
     ) -> Result<RegisteredCgroup, RemoteError>;
     /// 该登记的正确业务文件根视图。
     fn view(&mut self, target: &CgroupTarget) -> Result<RegisteredFileView, RemoteError>;
-    /// 受信完整任务集合的已有映射及异步操作准入校验；不能仅扫一个 PID。
+    /// 按声明的模式核验准入；full读写须证明完整映射范围，不能用局部PID扫描替代。
     fn preflight(
         &mut self,
         target: &CgroupTarget,
@@ -116,6 +116,8 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
                     directory_tree_delete_protection: self.worker_restart_recovery,
                     file_read_protection: false,
                     ordinary_write_protection: false,
+                    file_syscall_read_protection: self.worker_restart_recovery,
+                    file_syscall_write_protection: self.worker_restart_recovery,
                     include_descendants: true,
                     directory_tree: false,
                     pinned_restart_recovery: false,
@@ -284,13 +286,22 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
             binding_id: policy.binding_id,
             policy_id: policy.policy_id.clone(),
             policy_revision: policy.policy_revision.clone(),
+            coverage_mode: policy.coverage_mode,
             superseded_by_binding_id: None,
             generation: commit.generation,
             state: CgroupBindingState::Enforced,
             policy_committed: true,
             coverage_ready: true,
             audit_ready: false,
-            gaps: vec!["audit_unavailable".into()],
+            gaps: match policy.coverage_mode {
+                CgroupCoverageMode::Full => vec!["audit_unavailable".into()],
+                CgroupCoverageMode::FileSyscalls => vec![
+                    "audit_unavailable".into(),
+                    "existing_memory_mappings_outside_scope".into(),
+                    "asynchronous_io_outside_scope".into(),
+                    "preauthorized_inflight_operations_outside_scope".into(),
+                ],
+            },
         };
         self.generations
             .insert(policy.registration_id, commit.generation);
