@@ -285,7 +285,9 @@ Pod/容器归属来自可信接入链路，不要求普通控制请求重复提�
 
 普通读写联调：在上面的params中显式加`"coverage_mode":"file_syscalls"`，把protections改为`{"read":true,"ordinary_write":true,"delete":false}`。对应的file_syscall_read_protection/file_syscall_write_protection须为true。覆盖普通文件open、read/pread/readv、write/pwrite/writev、追加、O_TRUNC及truncate/ftruncate，包括策略安装前已打开的FD；目录枚举和无关属性操作不按内容读写拒绝。新建目录中的普通文件按运行时边界判断。旧服务端不认识新字段时拒绝，不能回退成另一种模式。
 
-file_syscalls不承诺已有内存映射、全部异步入口、提交前已授权的在途操作；对应gaps在状态中返回。full模式包含读写仍返回unsupported_environment，不因新增能力自动放开。内核可能同时限制部分新映射入口，但不等于完整映射保证。
+**省略coverage_mode的行为：**服务按full处理。策略中任一目标包含read=true或ordinary_write=true，当前整份请求返回unsupported_environment，不提交新规则、不增加generation，已有策略保留；即使同一请求还包含delete=true，也不会只执行删除部分。全部目标仅禁止删除时可省略该字段，但仍须满足对象、拓扑和能力校验。普通读写调用必须显式发送`"coverage_mode":"file_syscalls"`，服务不会根据protections自动选择此模式。本文仅说明现有行为，不修改服务端默认值。
+
+file_syscalls不承诺已有内存映射、全部异步入口、提交前已授权的在途操作；对应gaps在状态中返回。内核可能同时限制部分新映射入口，但不等于完整映射保证。
 
 `protections` 中 true 表示禁止对应操作，不是授予权限。`ordinary_write` 不代表所有内容修改方式都能覆盖。未知字段（包括 `policy_dsl`、`root_pid`、`file_resolution`、`fd_index`）拒绝解析。
 
