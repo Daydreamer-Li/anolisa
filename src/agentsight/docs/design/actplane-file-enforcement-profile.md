@@ -176,14 +176,14 @@ loaded on a live kernel.
 
 ## ACS cgroup v1 component preview
 
-Applies to branch `feature/sight/cgroup-file-guard`, code baseline `8f4a07e5e` or newer, with the opt-in `cgroup-file-guard` feature. It supports v1_memory and v2_unified, not mixed in one instance. Legacy PID commands, HTTP routes and the ActPlane release build remain unchanged; this is not a released ACS integration.
+Applies to branch `feature/sight/cgroup-file-guard`, using the new nested capabilities and no inner cgroup version, with the opt-in `cgroup-file-guard` feature. It supports v1_memory and v2_unified, not mixed in one instance. Legacy PID commands, HTTP routes and the ActPlane release build remain unchanged; this is not a released ACS integration.
 
 ### Implemented features
 
 | Feature | Current behavior |
 | --- | --- |
-| Ordinary file I/O | Explicit coverage_mode=file_syscalls denies reads, writes, append and truncation, including previously opened FDs. Directory listing and unrelated attributes remain allowed |
-| Deletion and directories | Exact-file and same-mount tree deletion; new files/subdirectories, exact-name and existing-subtree exclusions. Overlapping rules remain deny-first |
+| Ordinary file I/O | Check cgroup.read/write and file_syscalls in cgroup.coverage_modes. Explicit coverage_mode=file_syscalls denies reads, writes, append and truncation, including previously opened FDs. Directory listing and unrelated attributes remain allowed |
+| Deletion and directories | cgroup.delete plus detailed deletion capabilities; coverage_modes does not restrict deletion-only full policies. Exact-file and same-mount tree deletion; new files/subdirectories, exact-name and existing-subtree exclusions. Overlapping rules remain deny-first |
 | Binding lifecycle | One active Binding per container; atomic new-version replacement, failed-update retention, old-detach isolation, queries, explicit detach and release |
 | Container recreation | Atomically update trusted configuration, then register the new identity; no Sight restart. Configuration omission does not detach old instances |
 | Worker restart | A live Sight holder retains objects, rules, generations and history while restarting its enforcer worker |
@@ -191,7 +191,7 @@ Applies to branch `feature/sight/cgroup-file-guard`, code baseline `8f4a07e5e` o
 
 ### Capability boundaries
 
-- Full read/write admission is not implemented; file_read_protection/ordinary_write_protection remain false and full read/write requests reject. Existing mappings may still access data; all asynchronous paths, unlisted ioctl/special-filesystem operations and preauthorized operations are not guaranteed.
+- Full read/write admission is not implemented: cgroup.coverage_modes includes only file_syscalls, and full read/write requests reject. Existing mappings may still access data; all asynchronous paths, unlisted ioctl/special-filesystem operations and preauthorized operations are not guaranteed.
 - Whole-holder/sidecar exit continuity, automatic safe reclamation and lossless permanent auditing are not guaranteed. Existing pins alone do not establish full recovery; incompatible pins reject adoption without clearing.
 - Cross-mount, symlink, special-file and preexisting tree hard-link layouts reject. Directory ancestry is bounded at 64 levels; deeper/unknown identities conservatively deny. Replaced exact objects or changed identities need reapply; there is no automatic tracking.
 - Roots and historical generations consume bounded capacity: eight roots, 256 Binding records, 4096 rules/boundaries, 4096 held references and 512 KiB policy metadata. Exhaustion rejects, not eviction or unlimited updates.
@@ -203,7 +203,7 @@ Applies to branch `feature/sight/cgroup-file-guard`, code baseline `8f4a07e5e` o
 
 Business tasks and Sight must share a kernel with active BPF-LSM, readable BTF, effective BPF/PERFMON and verified sufficient memlock. A trusted source provides real container cgroup directories and business file views; an ID or same-named sidecar file alone is insufficient. Shared PID, privileged, SYS_ADMIN/SYS_PTRACE and long-lived SecCore FD retention are not required.
 
-AGENTSIGHT_CGROUP_CONFIG starts the Sight holder and worker through the existing v5 UDS/cgroup-v2 protocol, not HTTP/serve. Accept READY only for matching identity, Binding, coverage_mode and generation with enforced/coverage_ready; reconcile unknown outcomes before retrying, never detach first.
+AGENTSIGHT_CGROUP_CONFIG starts the Sight holder and worker through the existing UDS with outer protocol_version=5 and cgroup.operation only, not HTTP/serve. Accept READY only for matching identity, Binding, coverage_mode and generation with enforced/coverage_ready; reconcile unknown outcomes before retrying, never detach first.
 
 See the [interface contract](acs-cgroup-seccore-interface_zh.md) for configuration, requests, fields and errors. Build and test from `src/agentsight/`:
 

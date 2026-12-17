@@ -85,14 +85,14 @@ full v9、agent-file-guard v10），旧 pin 会被重新安装，而不是按新
 
 ## ACS cgroup v1 组件验证版
 
-适用`feature/sight/cgroup-file-guard`分支、代码基线`8f4a07e5e`或更新版本，需启用`cgroup-file-guard` feature。支持v1_memory和v2_unified，同一实例不混用。旧PID命令、HTTP路由及ActPlane发布构建不变，非正式ACS发布。
+适用`feature/sight/cgroup-file-guard`分支、使用新的嵌套能力结构，cgroup请求无内部version，需启用`cgroup-file-guard` feature。支持v1_memory和v2_unified，同一实例不混用。旧PID命令、HTTP路由及ActPlane发布构建不变，非正式ACS发布。
 
 ### 已实现功能
 
 | 功能 | 当前行为 |
 | --- | --- |
-| 普通文件读写 | 显式coverage_mode=file_syscalls，拦截读取、写入、追加和截断，包括安装前已打开的FD；目录枚举及无关属性允许 |
-| 删除与目录 | 精确文件及同挂载目录删除；覆盖新文件/子目录，支持精确名称和已有子树排除；重叠规则禁止优先 |
+| 普通文件读写 | 核对cgroup.read/write及cgroup.coverage_modes中的file_syscalls；显式coverage_mode=file_syscalls，拦截读取、写入、追加和截断，包括安装前已打开的FD；目录枚举及无关属性允许 |
+| 删除与目录 | cgroup.delete及删除细分能力，coverage_modes不限制仅删除full策略；精确文件及同挂载目录删除；覆盖新文件/子目录，支持精确名称和已有子树排除；重叠规则禁止优先 |
 | Binding生命周期 | 每容器一份活动Binding；新版本原子替换、失败保旧、旧解绑隔离、查询、显式解绑与释放 |
 | 容器重建 | 原子更新可信配置，再登记新身份，无需重启Sight；删除配置项不会解绑旧实例 |
 | 工作进程重启 | Sight持有者存活时保留对象、规则、代际及历史，重启enforcer worker |
@@ -100,7 +100,7 @@ full v9、agent-file-guard v10），旧 pin 会被重新安装，而不是按新
 
 ### 能力边界
 
-- 完整读写准入未实现，file_read_protection/ordinary_write_protection=false，full读写请求拒绝。已有映射仍可能访问；全部异步、未列出的ioctl/特殊文件系统操作及已授权在途操作不在完整保证内。
+- 完整读写准入未实现，cgroup.coverage_modes仅包含file_syscalls，full读写请求拒绝。已有映射仍可能访问；全部异步、未列出的ioctl/特殊文件系统操作及已授权在途操作不在完整保证内。
 - 整个持有者/sidecar退出连续性、自动安全回收及永久无丢失审计不保证。只有pin不足以完整恢复；不兼容pins拒绝接管且不清场。
 - 跨挂载、符号链接、特殊文件和目录既有硬链接拒绝。目录祖先最多64层，超深/未知身份保守拒绝；精确对象被替换或身份变化后须重新apply，不自动跟踪。
 - 根及历史代际占用有界容量：8根、256条Binding记录、4096规则/边界、4096持有引用、512KiB策略元数据；满容量拒绝，不自动驱逐或无限更新。
@@ -112,7 +112,7 @@ full v9、agent-file-guard v10），旧 pin 会被重新安装，而不是按新
 
 业务和Sight须同内核，BPF-LSM已启用、BTF可读，Sight具备BPF/PERFMON及经验证足够的memlock。可信接入方提供真实容器cgroup目录和业务文件视图，只有ID或sidecar同名文件不够。不要求共享PID、privileged、SYS_ADMIN/SYS_PTRACE或SecCore长期持有FD。
 
-AGENTSIGHT_CGROUP_CONFIG通过现有v5 UDS/cgroup-v2协议启动Sight持有者及worker，不使用HTTP/serve。只有实例、Binding、coverage_mode和generation匹配且enforced/coverage_ready时才标READY；结果未知先查询，不先解绑。
+AGENTSIGHT_CGROUP_CONFIG通过现有UDS及外层protocol_version=5，cgroup仅传operation启动Sight持有者及worker，不使用HTTP/serve。只有实例、Binding、coverage_mode和generation匹配且enforced/coverage_ready时才标READY；结果未知先查询，不先解绑。
 
 配置、请求、字段和错误见[接口契约](acs-cgroup-seccore-interface_zh.md)。从`src/agentsight/`构建和测试：
 
