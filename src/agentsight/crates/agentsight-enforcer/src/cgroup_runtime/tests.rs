@@ -4,7 +4,7 @@ use agentsight_enforcement_protocol::{
     CgroupDetachRequest, CgroupId, FileProtectionPolicy, PolicyMode,
 };
 
-fn record() -> Record {
+pub(super) fn record() -> Record {
     let target = CgroupTarget {
         registration_id: Uuid::new_v4(),
         kernel_boot_id: Uuid::new_v4(),
@@ -38,6 +38,7 @@ fn record() -> Record {
             gaps: vec!["audit_unavailable".into()],
         },
         last_request: request,
+        transaction_id: Uuid::nil(),
     }
 }
 

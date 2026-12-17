@@ -71,6 +71,7 @@ fn documented_examples_decode_as_real_wire_types() {
                             assert_eq!(status.state, CgroupBindingState::Detached);
                             "detached"
                         }
+                        CgroupResponse::Audit(_) => "audit",
                         CgroupResponse::Released { registration_id } => {
                             assert!(!registration_id.is_nil());
                             "released"
@@ -124,6 +125,10 @@ fn assert_documented_status(status: &CgroupBindingStatus) {
 fn cgroup_extension_round_trips_without_changing_outer_version() {
     let commands = [
         CgroupOperation::GetCapabilities,
+        CgroupOperation::GetCgroupAudit {
+            after_sequence: 0,
+            limit: 64,
+        },
         CgroupOperation::ApplyCgroupFilePolicy(policy()),
         CgroupOperation::GetBinding {
             binding_id: Uuid::new_v4(),
@@ -312,6 +317,20 @@ fn binding_status_preserves_scope_without_changing_legacy_full_response() {
         serde_json::from_value::<CgroupBindingStatus>(value).unwrap(),
         status
     );
+}
+
+#[test]
+fn audit_query_rejects_unbounded_pages() {
+    for limit in [0, 65, u32::MAX] {
+        assert!(
+            CgroupRequest::new(CgroupOperation::GetCgroupAudit {
+                after_sequence: 0,
+                limit
+            })
+            .validate()
+            .is_err()
+        );
+    }
 }
 
 #[test]

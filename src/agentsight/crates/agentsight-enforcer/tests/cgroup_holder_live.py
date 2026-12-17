@@ -136,7 +136,7 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         record('actual_idle_process_memory_kib', snapshots,
                all(value['Rss'] > 0 and value['Pss'] > 0 for value in snapshots.values()))
         maps = bpf_maps(parent.pid)
-        record('owned_bpf_map_allocation', maps, len(maps) == 6
+        record('owned_bpf_map_allocation', maps, len(maps) == 8
                and all(int(value.get('bytes_memlock', 0)) > 0 for value in maps))
         duplicate = subprocess.run([str(binary)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=10)
         record('duplicate_holder_rejected_before_kernel_initialization',

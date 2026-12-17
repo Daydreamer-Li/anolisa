@@ -179,6 +179,7 @@ fn serve_worker(
     stop: &AtomicBool,
 ) -> io::Result<()> {
     while !stop.load(Ordering::Acquire) {
+        runtime.tick();
         let mut poll = libc::pollfd {
             fd: stream.as_raw_fd(),
             events: libc::POLLIN,

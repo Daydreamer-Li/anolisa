@@ -150,6 +150,9 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
     def get(value):
         return call({'command': 'get_binding', 'params': {'binding_id': value['binding_id']}})
 
+    def audit(after=0, limit=64):
+        return body(call({'command': 'get_cgroup_audit', 'params': {'after_sequence': after, 'limit': limit}}))
+
     def operation(label, action, name, deny=True, actor=0, mode='root', **extra):
         value = actors[actor].command(dict(action=action, file=name, mode=mode, **extra))
         record(label, value, value.get('errno') == 1 if deny else value.get('ok'))
@@ -185,6 +188,9 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         register = {'command': 'register_cgroup_target', 'params': {
             key: target[key] for key in ['kernel_boot_id', 'hierarchy', 'cgroup_id']}}
         registered = body(call(register))
+        empty_audit = audit()
+        record('empty_audit_query_has_no_fake_events', empty_audit,
+               not empty_audit['events'] and empty_audit['next_sequence'] == 0 and caps['audit_ready'])
         first = policy('1', 0, [item('read.txt', read=True), item('write.txt', write=True)])
         full = dict(first)
         full.pop('coverage_mode')
@@ -205,6 +211,18 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
             operation(action + '_denied', action, 'write.txt')
         record('denied_truncation_has_no_content_effect', {'size': (view / 'write.txt').stat().st_size},
                (view / 'write.txt').read_bytes() == original)
+        first_page = audit(limit=1)
+        full_page = audit()
+        record('audit_limit_and_cursor_are_real', first_page, len(first_page['events']) == 1
+               and first_page['next_sequence'] == first_page['events'][0]['sequence'])
+        record('denial_audit_has_exact_binding_and_file', full_page,
+               not full_page['history_lost'] and full_page['kernel_dropped'] == 0 and full_page['malformed_events'] == 0
+               and all(event['binding_id'] == first['binding_id'] and event['generation'] == 1
+                       and event['registration_id'] == registered['registration_id'] and event['error'] == 1
+                       and int(event['inode']) in [(view / 'read.txt').stat().st_ino, (view / 'write.txt').stat().st_ino]
+                       and event['kernel_pid'] > 0 and event['kernel_tid'] > 0 for event in full_page['events'])
+               and {event['operation'] for event in full_page['events']} >= {1, 2})
+        audit_cursor = full_page['next_sequence']
         operation('read_only_rule_allows_append', 'append', 'read.txt', deny=False)
         operation('write_only_rule_allows_read', 'read', 'write.txt', deny=False)
         operation('protected_metadata_not_blocked', 'metadata', 'write.txt', deny=False)
@@ -220,6 +238,9 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
                                          'active_guard_median_ns': statistics.median(after), 'iterations_per_sample': 200,
                                          'samples': 5, 'includes_python_loop': True, 'performance_acceptance': 'not established'}
         record('unprotected_small_io_observation', report['small_io_observation'], min(before + after) > 0)
+        allowed_audit = audit(audit_cursor)
+        record('allowed_operations_do_not_fake_denial_events', allowed_audit,
+               not allowed_audit['events'] and allowed_audit['next_sequence'] == audit_cursor)
         full_update = policy('full-update', 1, first['file_protection_policy']['targets'])
         full_update['coverage_mode'] = 'full'
         value = apply(full_update)
@@ -245,6 +266,9 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         record('old_detach_is_terminal_only', value, value['state'] == 'detached' and not value['policy_committed'])
         operation('old_detach_does_not_remove_new_read_rule', 'read', 'read.txt')
         operation('old_detach_does_not_remove_new_write_rule', 'held_write', 'write.txt')
+        versions = audit()
+        record('audit_preserves_old_and_new_binding_versions', versions,
+               {event['binding_id'] for event in versions['events']} >= {first['binding_id'], second['binding_id']})
         trees = []
         for name, read in [('read-tree', True), ('write-tree', False)]:
             trees.append(item(name, read=read, write=not read, directory=True, exclusions=[
@@ -286,6 +310,10 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         record('worker_restart_retains_capability_profile', worker_profile, worker_profile == profile)
         record('scoped_state_survives_worker_restart', body(get(third)), ready(body(get(third)), third, 3))
         operation('directory_write_survives_restart', 'append', 'write-tree/file.txt')
+        restart_audit = audit()
+        record('audit_state_survives_worker_restart', restart_audit,
+               restart_audit['next_sequence'] >= audit_cursor and restart_audit['malformed_events'] == 0
+               and any(event['binding_id'] == third['binding_id'] for event in restart_audit['events']))
         fourth = policy('4', 3, trees)
         call({'command': 'apply_cgroup_file_policy', 'params': fourth}, lost=True)
         deadline = time.monotonic() + 5
@@ -361,6 +389,24 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
             'registration_id': restored_policy['registration_id'], 'binding_id': restored_policy['binding_id'], 'expected_generation': 1}}))
         record('recreated_binding_detaches_explicitly', value, value['state'] == 'detached' and not value['policy_committed'])
         operation('recreated_binding_detach_allows_read', 'held_custom_read', 'read-tree/file.txt', deny=False)
+        loss_policy = policy('audit-loss', 1, [item('read.txt', read=True)], rebuilt['registration_id'])
+        record('audit_loss_fixture_policy_active', body(apply(loss_policy)), ready(body(get(loss_policy)), loss_policy, 2))
+        # 只停止本夹具自有Sight消费者，业务演员照常执行；验证审计丢失不改变拒绝结果。
+        os.kill(holder.pid, signal.SIGSTOP)
+        try:
+            burst = actors[0].command({'action': 'burst_held_read', 'file': 'read.txt', 'count': 512})
+        finally:
+            os.kill(holder.pid, signal.SIGCONT)
+        record('audit_overflow_does_not_weaken_denial', burst, burst.get('denied') == burst.get('count') == 512)
+        loss = audit()
+        record('kernel_audit_loss_is_explicit', loss, loss['kernel_dropped'] > 0)
+        status = body(get(loss_policy))
+        record('audit_loss_does_not_fake_audit_ready_or_lose_enforcement', status,
+               status['audit_ready'] is False and ready(status, loss_policy, 2))
+        record('bounded_audit_history_does_not_claim_complete', audit(), audit()['history_lost'])
+        value = body(call({'command': 'detach_cgroup_file_policy', 'params': {
+            'registration_id': loss_policy['registration_id'], 'binding_id': loss_policy['binding_id'], 'expected_generation': 2}}))
+        record('audit_loss_still_allows_explicit_detach', value, value['state'] == 'detached' and not value['policy_committed'])
         report['state'] = 'verified' if all(row['passed'] for row in report['rows']) else 'failed'
     except Exception as error:
         report['state'] = 'blocked_or_failed'

@@ -80,6 +80,19 @@ def worker(base, group):
                 os.pwrite(held_handles[str(path)], b'x', 0)
             elif action == 'held_custom_truncate':
                 os.ftruncate(held_handles[str(path)], 1)
+            elif action == 'burst_held_read':
+                count = int(req.get('count', 512))
+                if not 1 <= count <= 512:
+                    raise ValueError('bounded audit loss fixture')
+                denied = 0
+                for _ in range(count):
+                    try:
+                        os.pread(read_fd, 1, 0)
+                    except OSError as error:
+                        if error.errno != errno.EPERM:
+                            raise
+                        denied += 1
+                return {'ok': True, 'pid': os.getpid(), 'count': count, 'denied': denied}
             elif action == 'held_pread':
                 os.pread(read_fd, 1, 0)
             elif action == 'held_readv':

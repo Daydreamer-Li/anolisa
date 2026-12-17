@@ -59,6 +59,7 @@ impl<P: CgroupProvider> CgroupControlService<P> {
     /// 内核保活和对象持有必须由已核验的独立引用提供，不靠服务正常析构假定安全。
     pub fn serve_until(&mut self, stop: &AtomicBool) -> std::io::Result<()> {
         while !stop.load(Ordering::Acquire) {
+            self.runtime.refresh_audit();
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
                     stream.set_read_timeout(Some(Duration::from_secs(5)))?;

@@ -186,6 +186,11 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         record('first_apply_retry_does_not_increment', value, ready(value, first, 1))
         for mode in ['root', 'fork', 'thread']:
             denied('target_delete_denied_' + mode, mode=mode)
+        audit = body(call({'command': 'get_cgroup_audit', 'params': {'after_sequence': 0, 'limit': 64}}))
+        record('kernel_audit_records_actual_delete_denial', audit,
+               len(audit['events']) >= 3 and audit['kernel_dropped'] == audit['malformed_events'] == 0
+               and all(event['operation'] == 4 and event['error'] == 1 and event['binding_id'] == first['binding_id']
+                       and int(event['inode']) == (view / 'read.txt').stat().st_ino for event in audit['events']))
         value = actors[0].command({'action': 'read', 'file': 'read.txt'})
         record('delete_only_does_not_block_read', value, value.get('ok'))
         value = actors[0].command({'action': 'append', 'file': 'read.txt'})

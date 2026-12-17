@@ -61,6 +61,13 @@ pub enum CgroupOperation {
     },
     /// 对账全部授权范围内的 cgroup 绑定，不列入旧 PID 列表。
     ListBindings,
+    /// 查询有界拒绝审计；授权与控制接口相同，不修改绑定或隐式确认历史完整。
+    GetCgroupAudit {
+        /// 上次已消费的序号，0表示从保留记录开始，过旧时返回history_lost。
+        after_sequence: u64,
+        /// 每页1..64个事件，未返回的事件通过next_sequence续读。
+        limit: u32,
+    },
     /// 只撤销精确绑定和代际，不因连接断开撤销。
     DetachCgroupFilePolicy(CgroupDetachRequest),
     /// 活动策略存在时不得释放目标。
@@ -198,6 +205,62 @@ pub struct CgroupBindingStatus {
     pub gaps: Vec<String>,
 }
 
+/// 一次内核拒绝及精确关联的绑定版本；不含文件内容或不可信路径字符串。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CgroupAuditEvent {
+    /// 持有者生命期内单调序号，不跨整个sidecar重启承诺恢复。
+    pub sequence: u64,
+    /// 登记实例。
+    pub registration_id: Uuid,
+    /// 拒绝时实际活动的Binding，包括随后被替换的旧版本。
+    pub binding_id: Uuid,
+    /// 对应业务策略。
+    pub policy_id: String,
+    /// 不可变策略版本。
+    pub policy_revision: String,
+    /// 拒绝时的内核代际。
+    pub generation: u32,
+    /// 内核monotonic纳秒时间，十进制字符串避免JSON数值精度损失。
+    pub timestamp_ns: String,
+    /// 实际匹配根的完整ID。
+    pub cgroup_id: crate::CgroupId,
+    /// 实际对象inode，十进制字符串。
+    pub inode: String,
+    /// 内核编码设备号。
+    pub device: u32,
+    /// 对象分配代际。
+    pub object_generation: u32,
+    /// 内核初始PID namespace中的进程号，不作为调用者认证依据。
+    pub kernel_pid: u32,
+    /// 内核初始PID namespace中的线程号。
+    pub kernel_tid: u32,
+    /// 被检查操作位：read=1、write=2、delete=4，可组合。
+    pub operation: u32,
+    /// 内核拒绝errno；本版记录Sight的EPERM拒绝。
+    pub error: u32,
+    /// 新目录项尚无inode时，记录的是父目录身份而非新文件身份。
+    pub parent_identity: bool,
+}
+
+/// 有界审计查询；历史淘汰和内核丢失必须显式展示。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CgroupAuditPage {
+    /// 按持有者接收序号排列的事件。
+    pub events: Vec<CgroupAuditEvent>,
+    /// 续读游标；空页保持请求游标。
+    pub next_sequence: u64,
+    /// 当前最早保留的事件序号，空缓存为最新序号+1。
+    pub oldest_sequence: u64,
+    /// 请求游标落在已淘汰历史之前，不保证历史完整。
+    pub history_lost: bool,
+    /// 内核事件缺失的累计计数，非零时audit_ready=false。
+    pub kernel_dropped: u64,
+    /// 格式、版本关联或通道读取错误的累计计数。
+    pub malformed_events: u64,
+}
+
 /// cgroup 专属返回，不改变旧 Applied/Detached 语义。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "response", content = "data", rename_all = "snake_case")]
@@ -212,6 +275,8 @@ pub enum CgroupResponse {
     Bindings(Vec<CgroupBindingStatus>),
     /// 已撤销绑定的终态。
     Detached(CgroupBindingStatus),
+    /// 拒绝审计分页结果，不能作为完整操作审计或永久存档。
+    Audit(CgroupAuditPage),
     /// 明确释放登记后的实例 ID。
     Released {
         /// 已释放的 ID。
@@ -257,6 +322,12 @@ impl CgroupRequest {
                 Ok(())
             }
             CgroupOperation::GetBinding { binding_id } => validate_ids(&[*binding_id]),
+            CgroupOperation::GetCgroupAudit { limit, .. } => {
+                if !(1..=64).contains(limit) {
+                    return Err(invalid("audit page limit must be 1..64"));
+                }
+                Ok(())
+            }
             CgroupOperation::ReleaseCgroupTarget { registration_id } => {
                 validate_ids(&[*registration_id])
             }
