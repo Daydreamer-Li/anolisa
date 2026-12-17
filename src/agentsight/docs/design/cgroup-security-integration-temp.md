@@ -2,7 +2,7 @@
 
 [中文版](cgroup-security-integration-temp_zh.md)
 
-> For branch `feature/sight/cgroup-file-guard`, code baseline `8f4a07e5e` or newer. Build for integration testing; not a release. Remove this temporary guide pair before opening a PR.
+> For branch `feature/sight/cgroup-file-guard`, rebuild code baseline `e867836c1` or newer with nested capabilities. Cgroup requests omit the inner version; outer protocol_version=5 is unchanged. Not a release. Remove this temporary guide pair before opening a PR.
 
 ## 1. Implemented features
 
@@ -17,7 +17,7 @@
 
 | Unimplemented or limited | Current behavior |
 | --- | --- |
-| Full read/write admission | file_read_protection/ordinary_write_protection=false; full requests containing read/write reject. Existing mappings may still access contents |
+| Full read/write admission | cgroup.coverage_modes excludes full; full requests containing read/write reject. Existing mappings may still access contents |
 | Other file entry points and in-flight operations | All asynchronous paths and unlisted ioctl/special-filesystem operations are not guaranteed; preauthorized operations, already-read data and completed changes cannot be retracted |
 | Whole-holder/sidecar exit continuity | Continuous protection or recovery is not guaranteed; only worker restart with a live holder is covered |
 | Arbitrary file topology | Cross-mount, symlink, special-file and preexisting tree hard-link layouts reject. Replaced exact objects or changed identities need reapply; there is no automatic tracking |
@@ -90,7 +90,7 @@ Use `AF_UNIX/SOCK_STREAM`, one request/response per connection. Send compact JSO
   "request_id": "00000000-0000-4000-8000-000000000001",
   "command": {
     "command": "cgroup",
-    "params": {"version": 2, "operation": {"command": "get_capabilities"}}
+    "params": {"operation": {"command": "get_capabilities"}}
   }
 }
 ```
@@ -99,7 +99,7 @@ Replace `operation` below and use a new `request_id` per call:
 
 | operation.command | operation.params | Result |
 | --- | --- | --- |
-| `get_capabilities` | Omit | Verify required read/write/deletion, object, descendant, recovery and audit capabilities |
+| `get_capabilities` | Omit | Read cgroup operations/coverage_modes and verify object, directory, descendant, recovery and audit capabilities |
 | `register_cgroup_target` | kernel_boot_id, hierarchy, cgroup_id; optional root_level | Save Sight's registration_id; registration is not enforcement |
 | `apply_cgroup_file_policy` | Policy below | First expected_generation=0; save successful generation |
 | `get_binding` / `list_bindings` | get: binding_id; list: omit | Query real state; reconcile lost replies first |
@@ -131,9 +131,9 @@ Ordinary-read/write `operation.params` example; replace the registration ID with
 }
 ```
 
-Require file_syscall_read_protection/file_syscall_write_protection=true. The still-false file_read_protection/ordinary_write_protection fields describe full guarantees. file_syscalls covers open, read/pread/readv, write/pwrite/writev, append, O_TRUNC and truncate/ftruncate. Directory enumeration and unrelated attributes are not denied as content operations. Existing mappings, all asynchronous paths and preauthorized in-flight operations remain outside the guarantee and appear in status gaps.
+Read result.Ok.data.data.cgroup: require read/write as requested and file_syscalls in coverage_modes. The four legacy flat read/write fields are removed; PID still uses its existing health. file_syscalls covers open, read/pread/readv, write/pwrite/writev, append, O_TRUNC and truncate/ftruncate. Directory enumeration and unrelated attributes are not denied as content operations. Existing mappings, all asynchronous paths and preauthorized in-flight operations remain outside the guarantee and appear in status gaps.
 
-For deletion-only testing, omit coverage_mode (full by default) and use read=false, ordinary_write=false, delete=true. Full requests containing read/write remain rejected, not silently narrowed.
+For deletion-only testing, check cgroup.delete and the exact-file/directory deletion capabilities. Omit coverage_mode (full by default) and use read=false, ordinary_write=false, delete=true; coverage_modes limits read/write only, not deletion-only policies. Full read/write requests reject as a whole, without silent narrowing.
 
 For directories, use `directory_tree` and a business directory path. Exclusions use `{ "path": "/protected/allowed", "kind": "exact_entry" }` or `directory_subtree`, strictly beneath the target. Name exclusions require an existing real parent; subtree exclusions require an existing same-mount directory. Unknown conditions reject the entire request, not silently narrow it.
 

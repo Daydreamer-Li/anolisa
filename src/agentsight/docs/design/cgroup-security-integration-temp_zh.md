@@ -2,7 +2,7 @@
 
 [English](cgroup-security-integration-temp.md)
 
-> 适用`feature/sight/cgroup-file-guard`分支，代码基线`8f4a07e5e`或更新版本。构建后用于联调，非正式发布；提PR前移除本临时文档及英文配套。
+> 适用`feature/sight/cgroup-file-guard`分支，代码基线`e867836c1`或更新版本，重新构建新的嵌套能力结构。cgroup请求不带子协议version，外层protocol_version=5不变，非正式发布；提PR前移除本临时文档及英文配套。
 
 ## 1. 已实现功能
 
@@ -17,7 +17,7 @@
 
 | 未实现或限制 | 当前行为 |
 | --- | --- |
-| 完整读写安全准入 | file_read_protection/ordinary_write_protection=false，full包含读写时拒绝；已有映射仍可能直接访问 |
+| 完整读写安全准入 | cgroup.coverage_modes不含full，full包含读写时拒绝；已有映射仍可能直接访问 |
 | 其他文件入口及在途操作 | 全部异步、未列出的ioctl/特殊文件系统操作不保证覆盖；已授权操作、已读数据和已完成修改不能追回 |
 | 整个持有者/sidecar退出连续性 | 不保证持续防护或恢复；只保证持有者存活时的worker重启 |
 | 任意文件拓扑 | 跨挂载、符号链接、特殊文件及目录既有硬链接拒绝；精确对象被替换或身份变化后须重新apply，不自动跟踪 |
@@ -90,7 +90,7 @@ AGENTSIGHT_ENFORCER_SOCKET=/run/agentsight/enforcer.sock \
   "request_id": "00000000-0000-4000-8000-000000000001",
   "command": {
     "command": "cgroup",
-    "params": {"version": 2, "operation": {"command": "get_capabilities"}}
+    "params": {"operation": {"command": "get_capabilities"}}
   }
 }
 ```
@@ -99,7 +99,7 @@ AGENTSIGHT_ENFORCER_SOCKET=/run/agentsight/enforcer.sock \
 
 | 顺序 / operation.command | operation.params | 结果 |
 | --- | --- | --- |
-| `get_capabilities` | 不传 | 核验所需读写/删除、对象、后代、恢复及审计能力 |
+| `get_capabilities` | 不传 | 读取cgroup操作和coverage_modes，并核验对象、目录、后代、恢复及审计能力 |
 | `register_cgroup_target` | kernel_boot_id、hierarchy、cgroup_id；root_level 可选 | 保存 Sight 返回的 registration_id，登记不等于保护生效 |
 | `apply_cgroup_file_policy` | 下方策略对象 | 首次 expected_generation=0，保存成功 generation |
 | `get_binding` / `list_bindings` | get 传 binding_id；list 不传 | 查询真实状态，响应丢失后先对账 |
@@ -131,9 +131,9 @@ AGENTSIGHT_ENFORCER_SOCKET=/run/agentsight/enforcer.sock \
 }
 ```
 
-能力查询须确认file_syscall_read_protection/file_syscall_write_protection为true；不能用仍为false的file_read_protection/ordinary_write_protection判断已具备完整保护。file_syscalls覆盖open、read/pread/readv、write/pwrite/writev、追加、O_TRUNC、truncate/ftruncate；目录枚举和无关属性不按内容读写拒绝。已有映射、全部异步入口、此前已授权的在途操作仍在保证之外，状态会列出gaps。
+能力查询读取result.Ok.data.data.cgroup：按需确认read/write为true，coverage_modes包含file_syscalls。四个旧平铺读写字段已移除，PID仍使用原health。file_syscalls覆盖open、read/pread/readv、write/pwrite/writev、追加、O_TRUNC、truncate/ftruncate；目录枚举和无关属性不按内容读写拒绝。已有映射、全部异步入口、此前已授权的在途操作仍在保证之外，状态会列出gaps。
 
-如果只测删除，省略coverage_mode（默认full）并使用read=false、ordinary_write=false、delete=true。full包含读写仍明确拒绝，不静默降级。
+如果只测删除，核对cgroup.delete和精确文件/目录删除细分能力，可省略coverage_mode（默认full），使用read=false、ordinary_write=false、delete=true；coverage_modes只限定读写，不限制仅删除。full包含读写仍整份拒绝，不静默降级。
 
 目录将 `kind` 改为 `directory_tree`、路径指向业务目录。排除项使用 `{ "path": "/protected/allowed", "kind": "exact_entry" }` 或 `directory_subtree`，必须严格位于目标之下。名称排除要求真实父目录已存在；子树排除要求真实目录已存在、同挂载。未知条件整份拒绝，不静默缩小策略。
 
