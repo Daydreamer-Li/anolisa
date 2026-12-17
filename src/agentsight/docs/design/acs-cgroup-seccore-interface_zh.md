@@ -91,8 +91,8 @@ SecCore 可按预设返回并行开发完整流程：能力检查 → 注册容�
           "directory_tree": false,
           "pinned_restart_recovery": false,
           "enforcer_restart_recovery": true,
-          "audit_ready": false,
-          "gaps": ["restart_recovery_unavailable", "mapping_preflight_unavailable", "nonfreezing_admission_unavailable", "audit_unavailable"]
+          "audit_ready": true,
+          "gaps": ["restart_recovery_unavailable", "mapping_preflight_unavailable", "nonfreezing_admission_unavailable", "audit_query_bounded"]
         }
       }
     }
@@ -113,10 +113,11 @@ SecCore 可按预设返回并行开发完整流程：能力检查 → 注册容�
 | `apply_cgroup_file_policy` | §5 的策略对象 | `binding`：提交后的 CgroupBindingStatus，见 §6 |
 | `get_binding` | `{"binding_id":"非零UUID"}` | `binding`：最新 CgroupBindingStatus，包括 detached 终态 |
 | `list_bindings` | 不发送 `params` | `bindings`：当前调用者的状态数组，包括尚未释放登记下的终态；无绑定返回 `[]` |
+| `get_cgroup_audit` | `after_sequence`（u64，首次0）、`limit`（1–64） | `audit`：有界拒绝审计页；不修改绑定或代际 |
 | `detach_cgroup_file_policy` | §7 的解绑对象 | `detached`：CgroupBindingStatus，state=detached |
 | `release_cgroup_target` | `{"registration_id":"非零UUID"}` | `released`：`{"registration_id":"被释放的UUID"}` |
 
-例如查询操作为 `{"command":"get_binding","params":{"binding_id":"00000000-0000-4000-8000-000000000040"}}`，列表操作为 `{"command":"list_bindings"}`，释放操作为 `{"command":"release_cgroup_target","params":{"registration_id":"00000000-0000-4000-8000-000000000010"}}`。均嵌入 §2 的 `operation` 字段。未知命令不受支持；没有 `subscribe_cgroup_events` 接口。
+例如查询操作为 `{"command":"get_binding","params":{"binding_id":"00000000-0000-4000-8000-000000000040"}}`，列表操作为 `{"command":"list_bindings"}`，释放操作为 `{"command":"release_cgroup_target","params":{"registration_id":"00000000-0000-4000-8000-000000000010"}}`。均嵌入 §2 的 `operation` 字段。未知命令不受支持；没有`subscribe_cgroup_events`流式接口，拒绝审计使用get_cgroup_audit分页查询。
 
 一次请求只有一个 `Ok` 或 `Err`。列表不得静默截断或丢弃未就绪状态；当前没有分页协议，结果超出帧/容量限制返回 `capacity_exceeded`。一个登记只允许一个活动绑定，多份业务策略由 SecCore 合并为完整策略集；父子根重叠、Pod 父根误作容器根必须拒绝。
 
@@ -256,8 +257,8 @@ file_syscalls不承诺已有内存映射、全部异步入口、提交前已授�
       "state": "enforced",
       "policy_committed": true,
       "coverage_ready": true,
-      "audit_ready": false,
-      "gaps": ["audit_unavailable"]
+      "audit_ready": true,
+      "gaps": ["audit_query_bounded"]
     }
   }}}
 }
@@ -290,7 +291,7 @@ coverage_ready 表示本次所需文件范围与执行入口已经核验，不�
 | `directory_tree` | boolean | 是否支持完整目录树、新文件、排除项和视图校验 |
 | `pinned_restart_recovery` | boolean | 完整退出恢复保证；当前false，不能由局部pin或进程重启推导为true |
 | `enforcer_restart_recovery` | boolean，缺省false | Sight持有进程存活时，enforcer工作进程重启保留原执行核心与登记；不代表整个sidecar恢复 |
-| `audit_ready` | boolean | 审计通道可用性，独立于执行 |
+| `audit_ready` | boolean | 拒绝审计通道当前正常，独立于执行；内核丢失/格式或版本关联失败时false，不代表永久或无丢失存档 |
 | `gaps` | array of string | 缺少或不支持的能力原因；为空表示此能力查询没有已知缺口 |
 
 本期不冻结业务，只覆盖工作进程重启。仅删除apply需目标/文件/内核/后代、exact_file_delete_protection和enforcer_restart_recovery；含读写要求必须按coverage_mode核验对应能力；file_syscalls只对声明的普通调用范围标READY，full缺能力时仍拒绝，不能只凭恢复字段标READY。仅删除目录需directory_tree_delete_protection；审计按业务要求核验，整个sidecar恢复仍不支持。服务端独立校验。
@@ -355,8 +356,8 @@ coverage_ready 表示本次所需文件范围与执行入口已经核验，不�
       "state": "detached",
       "policy_committed": false,
       "coverage_ready": false,
-      "audit_ready": false,
-      "gaps": ["audit_unavailable"]
+      "audit_ready": true,
+      "gaps": ["audit_query_bounded"]
     }
   }}}
 }
@@ -421,23 +422,43 @@ release_cgroup_target 只接收 registration_id，存在活动策略时返回 bi
 
 ## 9. 当前实现状态与双方同步开发验收
 
-本节描述实际进度，不改变 §1–§8 的目标契约：
+本版为feature/sight/cgroup-file-guard分支的普通拦截交付，不改变§1–§8契约，不代表完整读写安全准入或正式ACS发布。
 
-- 未知根登记可刷新同路径可信部署配置，无需重启持有者或工作进程。完整核验后仅增加新根，禁止刷新trusted_uid/pin_directory或已有实例/视图；删除配置旧项不解绑，已释放登记不复活，八根上限包含持有者保留的历史根。畸形JSON、宽权限/链接配置、重复目标及视图替换失败保持旧策略。5.10上BPF/PERFMON、NoNewPrivs=1对照的扩展精确删除/新目标接入v1/v2各91项通过。
+### 拒绝审计查询与容量
 
-- 七种请求、客户端及UDS分发已升级为子协议v2，登记为三个必填身份字段和可选层级，apply不接受agent_id，可选核验文件视图版本。旧PID默认行为不变。
-- 显式设置AGENTSIGHT_CGROUP_CONFIG时，Sight持有进程初始化唯一CgroupRuntime，enforcer工作进程使用原UDS并经父子私有socketpair转发。可信配置逐对象核验，显式trusted_uid、独占持有锁、最多八个并发请求，不启用serve。
-- v1/v2持有者模式各22项通过。仅删除策略的真实UDS闭环各61项通过：apply返回enforced，普通删除及测试的io_uring UNLINKAT（含强制异步）返回EPERM；非目标放行、失败保旧、新版本新ID、迟到旧解绑、丢回执对账、40层后代、活动策略下工作进程重启及显式撤销均验证。
-- 受限UID0持有者仅BPF/PERFMON、NoNewPrivs=1的v1/v2对照各61项通过，工作进程重启保持该能力组合；未使用SYS_ADMIN/SYS_PTRACE。该共享测试机上两cap配置在64MiB memlock下仍加载失败，预设不限上限后通过；不是生产默认、不是内存预分配，也不证明64MiB足够。
-- 显式file_syscalls普通读写在当前5.10的v1/v2各100项通过，包含真正销毁旧根并在同路径重建、旧身份拒绝/新身份重新保护、已有FD、截断无副作用、目录新文件/排除、目录枚举/元数据允许、非目标放行、更新/迟到旧解绑、丢回执、worker重启和新容器接入。仅BPF/PERFMON、NoNewPrivs=1，memlock沿用显式测试条件；未冻结业务。已有映射读写仍可成功是明确缺口复现，不当作完整防护通过。
-- 完整读写无冻结准入仍未完成，full请求包含read/ordinary_write整份返回unsupported_environment，不改变旧策略。完整目录读写、复杂挂载、任意异步入口、整个sidecar恢复及ACS真实拦截仍未验收。enforcer_restart_recovery不等于完整恢复。
-- 目录删除的原生UDS在5.10上v1/v2各38项通过：已有/新文件、精确名称与已有子树排除、同inode别名不豁免、重叠目标、稳定根/祖先拒绝改名、异步UNLINKAT、更新/旧解绑及重启。根销毁后查询降级，仍可显式解绑，不使用缓存enforced欺骗调用方。
-- 新增names map按真实父目录身份+名称匹配，trees value增加祖先锚点；旧pinned ABI明确拒绝，不静默清场复用。此前47项组件报告属于名称排除扩展前的历史验证，不当作当前原生完整性证据。
-- 本机5.10的v1精确文件与预检102项已验证；v2统一树的精确文件与冻结任务预检104项及实际内核FD注册已验证。不支持同执行实例混用两种层级。计数包含允许对照和缺口复现，不代表全部安全入口已覆盖。
-- maps/links私有pin与真实对象引用仍由Sight负责，SecCore长期FD托管实验已移除。复杂挂载/排除、已有映射及异步入口预检、持久状态/安全回收、完整审计和ACS BPF-LSM仍待验收。
-- 预检明确拒绝局部PID namespace、内核读取失败、非法掩码、空显式对象集合和超预算计数；v2按实际冻结位及cgroup完成标志核验。检测器通过不代表提交期间冻结租约已接通。
-- 私有bpffs核验对象后接管扩展为30项，含缺少新截断钩子时拒绝且保留原拒绝行为：事务/代际及真实文件分配身份不符时拒绝，恢复不改内核策略，新Sight取得引用后旧持有者退出仍防护。元数据持久化和异常退出间隙保活尚未完成，完整恢复能力仍为false。
-- 十一份JSON按真实协议类型解析。空闲debug双进程RSS合计约13.3MiB，PSS合计约5.9MiB；此前五个BPF map报告bytes_memlock共839680字节，仅为历史记账量；当前增加names map及trees祖先锚点，不能继续当作新布局内存占用。尚未测满策略容量或ACS，不作为生产内存保证，也不是64MiB预分配。
+本版已接通内核拒绝事件→Sight版本关联→原生UDS查询。operation为`{"command":"get_cgroup_audit","params":{"after_sequence":0,"limit":64}}`，成功内部response为audit，载荷包含events、next_sequence、oldest_sequence、history_lost、kernel_dropped、malformed_events。读取后以next_sequence续读；空页保持游标，超前游标返回invalid_request，不能把响应超时当未发生事件。
+
+events逐项回传sequence、registration_id、binding_id、policy_id、policy_revision、generation、timestamp_ns（monotonic十进制字符串）、cgroup_id（十进制字符串）、inode（十进制字符串）、device、object_generation、kernel_pid/kernel_tid、operation（read=1/write=2/delete=4组合）、error（本版EPERM=1）、parent_identity。新目录项无inode时parent_identity=true表示父目录对象。事件由内核真实拒绝生成，包含旧版本，不从调用请求伪造；不记录文件内容或不可信路径字符串。kernel_pid/kernel_tid是内核初始PID namespace编号，不作为跨容器认证依据。
+
+内核ring为16KiB，Sight保留最近128项，每次消费最多128项，每页最多64项。history_lost表示游标落在已淘汰历史前；kernel_dropped或malformed_events非零时audit_ready=false，但不撤销文件规则或改generation。授权与控制通道相同，worker重启保留缓存/游标；整个持有者退出不保证审计历史。audit_query_bounded明确本版只做有界拒绝记录，不记录所有允许访问或自动永久存档。需要持久审计时调用方主动分页保存并监测缺口，不能只看audit_ready；要求无丢失完整历史的场景本版不满足。
+
+### 能力边界评估
+
+结论：不是Sight已被证明做不了，也不是完整代码已有、只差开关。普通调用已实现；完整读写尚缺安全设计和实现，已测试内核候选又存在限制。未知路线不能写成“技术上保证可实现”，未完成逻辑也不能全部交给ACS。
+
+| 类别 | 明确范围与交付口径 |
+| --- | --- |
+| 已实现且声明范围内验证 | file_syscalls普通读写/已有FD/截断、同挂载删除与排除、原子更新/旧解绑隔离、worker重启、新容器真实配置刷新、有界拒绝审计；不等于ACS生产验收 |
+| Sight尚未实现 | 完整映射清单、准入期间新映射/fork/迁入的检查至提交竞态控制、异步请求归属和在途I/O安全准入；工程上可继续研发，当前没有全场景可行性证明 |
+| 已测试候选受目标内核限制 | 本机5.10三类探针均拒绝bpf_find_vma，task_vma缺BTF；无helper的sleepable对照可用。只否定这些路径，不否定所有5.10或所有方案；需Sight确定安全路线，平台核实所需机制，不能断言升级即可解决 |
+| 本阶段尚未交付 | 整个持有者/sidecar退出连续性、引用安全回收及持久无丢失完整审计；不是本质不可实现，但需要继续开发，不能通过只pin数字规则或让SecCore长期托管FD代替 |
+| 本质不能承诺 | 收回已读入内存的数据、撤销已完成修改、仅靠文件LSM逐次阻止已有映射的CPU访问；完整准入应检查危险映射并拒绝不安全安装，不保证强制追回既有访问 |
+| 对象与信任边界 | 登记根及后代以外的迁移、外部服务代执行、同进程多Session不自动覆盖；业务可篡改控制资源的部署也不承诺可靠防护 |
+| 文件拓扑限制 | 跨挂载、符号链接、特殊文件及目录既有硬链接明确拒绝；精确对象被外部替换后须重新apply。目录祖先匹配最多64层，超深/未知身份会保守拒绝，不能承诺任意拓扑不误拦 |
+
+完整模式交付门槛：先证明完整目标范围、锁保护检查和检查到生效不漏防，再验证新映射/fork/迁移及在途I/O；失败或未知保留旧策略且明确拒绝。补helper、设置能力位或通过普通模式测试，都不满足这项门槛。不冻结业务、不擅自扩大业务权限和不误拦正常操作的约束不降低；不承诺零开销。
+
+依据：[模式准入](../../crates/agentsight-enforcer/src/cgroup_runtime/provider.rs)、[实际能力](../../crates/agentsight-enforcer/src/cgroup_runtime.rs)、[开发诊断](../../crates/agentsight-enforcer/src/cgroup_file_guard/preflight.rs)。完整准入探索扩展不纳入本版运行代码；已测限制只作为能力边界证据，不是完整防护通过。
+
+### 实现与验证记录
+
+- 原七种控制请求及新增拒绝审计查询使用外层v5/子协议v2；旧PID接口不变。显式AGENTSIGHT_CGROUP_CONFIG启用唯一Sight持有者和enforcer worker，经私有socketpair使用原UDS，不启用serve。
+- 第二点容器重建问题已修复：可信接入方原子更新同路径私有配置，再登记新cgroup身份。已验证旧根销毁/同路径重建、新身份重新保护，无需重启Sight。配置错误保旧、已释放ID不复活，不能只提交裸新ID；八根上限包含历史根。
+- 当前5.10 x86_64上v1/v2普通读写/审计各112项、精确删除/配置刷新/审计各92项、目录删除各38项、worker持有各22项、核验对象接管30项通过。包含已有FD、截断无副作用、排除/新文件、40层后代、失败保旧、旧解绑隔离、回执丢失及真实拒绝对照；不是全部入口或ACS生产验收。
+- 普通交付不冻结业务，不增加主容器权限。受限持有者只保留BPF/PERFMON、NoNewPrivs=1；本机64MiB memlock对照仍加载失败、预设不限上限后通过，仅属实验资源条件，不是生产默认或内存预分配。
+- 完整full读写继续拒绝，已有映射仍可直接访问。完整范围、锁保护清单、提交屏障及在途I/O未完成；候选内核探测只否定已测路径，不能推断所有方案不可行。整个持有者/sidecar退出连续性、复杂挂载及持久无丢失审计不在本次保证内。
+- 当前八个maps，旧pins缺新map/钩子或ABI不符时拒绝接管且不清场；真实对象由Sight持有，不要求SecCore长期托管。历史代际保留，满容量拒绝，不承诺无限更新或自动安全回收。
+- 文档JSON经实际协议类型解析。空闲内存快照与旧五map记账量仅作开发记录，不当作当前满策略/ACS内存保证；生产性能及ACS接入需独立验收。
 
 原生接线配置：version=1、trusted_uid、targets（每项target为可信发现链路的完整内部CgroupTarget，directory/view为部署侧可访问的绝对路径），可选pin_directory。配置必须是本进程拥有、无其他用户权限、单链接普通文件，最大32KiB；目标最多八项。pin_directory必须是部署侧准备的私有空bpffs目录，不自动挂载/清理；本期进程级持有不要求SecCore长期保留FD。默认仅删除及显式file_syscalls普通读写apply已接通；full读写所需的完整无冻结准入缺失时仍明确拒绝。新增inode_setattr只检查内容尺寸，不拒绝无关属性；旧pins缺少新钩子时拒绝接管，不清场。
 
@@ -459,24 +480,24 @@ cargo test -p agentsight-enforcer -p agentsight-enforcement-protocol --test cgro
 
 Rust 客户端使用 `EnforcementClient::cgroup_capabilities()` 和 `cgroup(CgroupRequest::new(operation))`。协议类型位于 `crates/enforcement-protocol/src/cgroup_control.rs`；服务分发位于 `crates/agentsight-enforcer/src/service.rs`，真实 UDS 测试位于 `crates/agentsight-enforcer/tests/cgroup_control.rs`。其他语言按相同 JSON 和错误格式开发，不需要使用 Rust。
 
-### 后续执行对接条件（不属于本版已可用接口）
+### 后续执行对接条件
 
-- Sight 侧待做：可信 SecCore 授权、目标/文件对象接入、目录树与排除项、已有映射预检、实际状态和幂等处理、退出保活/恢复、审计。这些不能转交 ACS 代为实现。
-- ACS/SecCore 待核实：是否同沙箱内核，完整 memory 容器根与实际后代结构，可信对象/文件视图如何取得，BPF-LSM/BTF/执行权限，任务迁移与实际生命周期通知。主容器无需因此默认加权限或降权。
-- 当前可选 Rust 组件能接受同内核 cgroup 目录 File 和精确文件 File，已测子树、文件操作、更新及单目标撤销；它不是 Socket 接口，也没有服务退出持续保护。详细边界见 [ACS 组件验证说明](actplane-file-enforcement-profile_zh.md#acs-cgroup-v1-组件验证版)。
+- Sight侧待做：完整安全准入、复杂挂载拓扑、完整退出恢复/安全回收和持久无丢失审计；已有有界拒绝查询、UDS、真实目标/视图解析、同挂载目录排除、状态及幂等处理不再归为“未实现”。生产多租户授权和ACS接入仍须核验。这些不能转交ACS代为实现。
+- ACS/SecCore待核实：是否同沙箱内核，可信memory根与实例归属，真实文件视图如何取得，BPF-LSM/BTF/有效权限、memlock、任务迁移与生命周期通知。重建时更新可信配置并重新登记；主容器不因此默认加权限或降权。
+- 可选Rust组件与原生UDS已有阶段实现，但不是完整退出连续性或full读写保证。详细边界见[ACS组件验证说明](actplane-file-enforcement-profile_zh.md#acs-cgroup-v1-组件验证版)。
 
 ### 已有本地执行能力与控制接口的对应关系
 
 以下方法属于 `agentsight-enforcer` 的可选 `cgroup-file-guard` feature，供双方理解 Sight 已实现的执行基础，不是另一套 SecCore 远程调用协议。
 
-| 本地 Rust 方法 | 当前作用 | 尚需接到的控制操作 |
+| 本地 Rust 方法 | 当前作用 | 已接入或使用边界 |
 | --- | --- | --- |
-| `CgroupFileGuard::load()` | 加载并挂接十个文件 LSM hooks；环境不支持时失败 | enforcer 执行后端初始化 |
-| `RegisteredCgroup::verify(target, directory: File)`、`register(registration)` | 核验同内核 memory 目录对象并登记，返回登记 UUID | `register_cgroup_target`；当前 JSON 无法交付目录 File |
-| `ExactFileProtection::new(file: File, protections)`、`apply(id, expected_generation, files)` | 准备精确文件规则并提交代际，返回登记 ID 和新 generation | `apply_cgroup_file_policy`；当前路径不能代替真实 File |
-| `committed()`、`identity_errors()` | 已提交记录及身份读取错误计数 | `CgroupRuntime` 已组合绑定状态，默认 daemon 尚未接入 |
-| `detach(id, expected_generation)` | 撤销单个登记范围的激活记录 | `CgroupRuntime` 已核对 binding ID 和幂等终态，默认 daemon 尚未接入 |
+| `CgroupFileGuard::load()` | 加载并挂接十二个文件LSM hooks；环境不支持时失败 | 显式cgroup持有者初始化；不代表全部入口已覆盖 |
+| `RegisteredCgroup::verify_with_kernel(target, directory: File)`、`register(registration)` | 核验真实cgroup目录与层级，返回登记UUID | `register_cgroup_target`由可信配置提供对象；普通JSON不传FD |
+| `ExactFileProtection::new(file: File, protections)`、`apply_resolved(id, expected_generation, resolved)` | 准备真实精确/目录对象规则并提交代际 | 原生apply解析可信视图后使用；full读写仍须完整准入 |
+| `committed()`、`identity_errors()`、`verify_active()` | 已提交记录、身份错误及实际代际核验 | `CgroupRuntime`组合get/list状态，失效返回降级 |
+| `detach(id, expected_generation)` | 撤销单个登记范围的激活记录 | 原生detach核对Binding/代际，迟到旧解绑不撤新版本 |
 
 `CgroupRuntime` 有逻辑登记释放及防复活记录，但不会提前回收内核注册槽或历史文件引用；不能据此声称正式 `release_cgroup_target` 已完成安全回收。现有执行测试可作为下一步接线的依据，但不改变本文 Socket 接口的实际返回。
 
-本版交付口径：SecCore 与 Sight 可据同一目标返回、状态和幂等规则并行开发；SecCore 先使用 Mock，Sight 后续补齐实现并通过真实执行验收。当前真实服务的阶段限制仅按本节判断，不将预设成功返回宣称为已上线。
+本版交付口径：SecCore与Sight可据同一契约并行开发，Mock只用于协议回放；已声明的普通调用/删除范围可使用本分支原生UDS联调。完整读写仍未交付，必须拒绝full读写，不将候选诊断、Mock或普通模式READY宣称为完整生产防护。

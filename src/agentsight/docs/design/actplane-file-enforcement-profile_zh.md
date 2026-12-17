@@ -207,10 +207,11 @@ v1/v2 真机各 22 项核验登记及释放记录在强杀/正常停止工作进
 enforcer_restart_recovery，只有持有者模式返回 true；pinned_restart_recovery
 仍为 false。这些测试不包含成功 apply 和活动策略恢复的整体验收。
 
-目标 5.10 BTF 未提供 task_vma 迭代器，实际单 VMA helper 探测被 verifier 拒绝为
-unknown func bpf_find_vma#180；不能从 helper 枚举推断支持。无锁 mm->mmap/vm_next
-扫描仅作诊断，完整无冻结映射准入未证实。原生读写 apply 返回 unsupported_environment
-和明确原因。已有映射不会执行删除，精确文件删除独立核验；不丢弃请求操作或缩小范围。
+目标 5.10 BTF 未提供 task_vma 迭代器；raw tracepoint、普通file_open和sleepable file_open三条路径分别加载时，VMA helper均被verifier拒绝为unknown func bpf_find_vma#180。不调用该helper的sleepable阳性对照能加载、挂接并实际回调；不能把失败归因为sleepable钩子一概不可用，也不能从头文件中的helper枚举推断支持。task_vma独立加载因缺少内核BTF类型拒绝。这是本机实测，不是所有5.10发行版结论。
+
+上述完整准入探索只保留为能力边界证据，不纳入本次普通交付运行代码或联调流程。已有有界预检仍只用于开发诊断，不能授权full读写。
+
+无锁mm->mmap/vm_next或读取i_mmap空指针不能证明检查到生效期间无竞态；i_mmap_writable只反映共享映射，不代替私有读映射检查，也不能直接修改内核计数来启用防护。完整目标范围、锁保护映射清单、fork/迁移/映射提交屏障和此前已授权I/O仍未实现。full读写apply继续返回unsupported_environment，普通file_syscalls不受该候选探测影响。已有映射不会执行删除，精确文件删除独立核验；不丢弃请求操作或缩小范围。
 
 空闲 debug 双进程 RSS 合计约 13.3 MiB、PSS 合计约 5.9 MiB；五个 maps 的
 bytes_memlock 报告共 839680 字节。这是合成场景快照和 map 记账量，不是全部 BPF
@@ -268,11 +269,19 @@ CgroupPolicyRequest及Binding状态新增coverage_mode：默认full不变，file
 
 file_syscalls目录只用运行时边界，不安装会抵消名称排除的静态inode规则；已有硬链接拓扑仍拒绝准备。小规模观察使用五份样本、每份200次未保护文件读取，包含Python循环开销，不代表生产性能验收或零开销。
 
+本次交付仍拒绝完整full读写；即使平台补齐锁保护读取，完整范围、提交屏障和异步准入仍须验证，不能仅按内核版本或helper切换能力。
+
+### 有界原生拒绝审计
+
+Sight将内核实际拒绝送入16KiB ring，使用独立丢失计数和80字节带版本的事件ABI。持有者按根/代际/事务关联确切Binding版本，保留128项，get_cgroup_audit每页1–64项。记录内核对象、操作位和errno，不记录内容或不可信路径；不新增服务器或容器，worker重启保留缓存/游标。
+
+原生v1/v2普通读写夹具各扩展为112项，含实际文件/旧新版本关联、允许操作不伪造拒绝事件、分页和重启保留，以及有界溢出。只停止夹具自有的持有者消费者、合成业务继续时，丢失明确上报且audit_ready=false，文件拒绝和coverage仍保持。缓存淘汰通过history_lost报告；这是有界拒绝记录，不是所有访问或持久无丢失历史。当前八个maps包含audit_events/audit_dropped，旧pins缺新map拒绝接管，不清空规则。
+
 ### 边界与责任归属
 
 AgentSight 尚待实现：完整目录排除项/挂载视图分类，已有映射预检，发布协议及
-coordinator/提供者认证，pinned 重启接管和安全回收，完整违规审计，容器销毁及
-重建验证和发布打包。未 pin 的组件 Drop 后卸载；仅 pin 内核不构成完整跨 daemon 退出持续防护。
+coordinator/提供者认证，pinned 重启接管和安全回收，持久无丢失违规审计，ACS真实容器销毁及
+重建验收和发布打包。未 pin 的组件 Drop 后卸载；仅 pin 内核不构成完整跨 daemon 退出持续防护。
 绑定前已有的可写共享映射仍能写入，已通过修改字节并核对文件复现。
 文件对象被替换后需重新下发。io_uring/AIO 异步路径和全部系统调用覆盖未验证。
 这些组件未完成项不能全部交给 ACS 承担。

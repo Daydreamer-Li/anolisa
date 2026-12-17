@@ -337,11 +337,11 @@ forged worker mode and holder death. The additive enforcer_restart_recovery fiel
 defaults to false and is true only in holder mode; pinned_restart_recovery remains
 false. These tests do not validate successful apply or active-policy recovery.
 
-The target 5.10 BTF lacks a task_vma iterator, and the live single-VMA helper probe
-is rejected by the verifier with unknown func bpf_find_vma#180. A helper enum is
-not runtime support. Unlocked mm->mmap/vm_next scanning remains diagnostic;
-complete nonfreezing mapping admission is unverified. Native read/write apply
-returns unsupported_environment with an explicit mapping-admission failure.
+The target 5.10 BTF lacks a task_vma iterator. Separately loaded raw-tracepoint, ordinary file_open and sleepable file_open probes all reject the VMA helper with unknown func bpf_find_vma#180. The sleepable positive control without that helper loads, attaches and actually runs: sleepable-hook support itself is not the failing condition, and header enums are not runtime support. Independent task_vma loading fails for lack of its kernel BTF type. These are results for this host, not every 5.10 distribution.
+
+Those additional full-admission experiments are retained as capability evidence only, not runtime code or an integration procedure in this ordinary-file delivery. The legacy bounded preflight remains diagnostic and cannot authorize full read/write.
+
+Unlocked mm->mmap/vm_next scanning or an empty i_mmap pointer cannot prove race-free check-to-commit behavior. i_mmap_writable counts shared mappings, not private readable mappings; directly changing kernel counters is not a supported admission path. Complete task scope, locked mapping inventory, fork/migration/mapping commit barriers and preauthorized I/O remain unimplemented. Full read/write apply still returns unsupported_environment; candidate diagnostics do not change file_syscalls behavior.
 Exact-file deletion is checked separately because existing mappings do not delete
 entries; neither request bits nor file ranges are silently narrowed.
 
@@ -419,12 +419,20 @@ On native 5.10, v1/v2 each passed 100 UDS checks with only BPF/PERFMON and NoNew
 
 Directory file_syscalls rules use runtime boundaries, not static inode rules that could override name exclusions. Existing hard-link topology still rejects preparation. A bounded observation uses five samples of 200 unprotected reads, includes Python loop overhead and does not establish production performance or zero overhead.
 
+Full read/write remains rejected in this delivery. Even if a platform supplies a locked reader, complete scope, commit barriers and asynchronous admission still require verification; a kernel version or helper alone does not enable capability flags.
+
+### Bounded native denial auditing
+
+Sight emits actual kernel denials into a 16 KiB ring, with a separate loss counter and an 80-byte versioned event ABI. The holder associates the root/generation/transaction with the exact immutable Binding version, retains 128 records and exposes get_cgroup_audit pages of 1–64 records. Kernel objects, operation bits and errno are recorded, not contents or untrusted paths. No new server or container is required. Worker restart retains the cursor and history.
+
+Native v1/v2 ordinary-I/O fixtures extend to 112 checks each, including file/version association, no fake denial records for allows, pagination, restart retention and bounded overflow. Stopping only the owned test holder consumer while synthetic business continues causes explicit loss; audit_ready=false while file denial and coverage remain intact. Cache eviction reports history_lost. This is bounded denial auditing, not all accesses or durable lossless history. Eight maps now include audit_events/audit_dropped; old pins missing them reject adoption without clearing rules.
+
 ### Boundaries and ownership
 
 **Remaining AgentSight work:** complete exclusion/mount-view classification;
 preexisting-map preflight; published protocol/coordinator/provider authentication;
-pinned restart recovery and safe garbage collection; complete violation audit;
-container destruction/recreation verification and packaging. An unpinned preview
+pinned restart recovery and safe garbage collection; durable lossless audit;
+actual ACS container destruction/recreation acceptance and packaging. An unpinned preview
 unloads when dropped; kernel pins alone do not establish complete daemon-exit continuity. Mapping stores through a
 shared writable mapping created before apply still succeed; this was reproduced
 by writing a byte and checking the file. Replacement inodes require a new policy.
