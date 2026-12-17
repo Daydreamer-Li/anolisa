@@ -71,9 +71,11 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         (run / 'result.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
         print(json.dumps(report['rows'][-1], ensure_ascii=False), flush=True)
 
-    def call(operation, lost=False, invalid_frame=False):
+    def call(operation, lost=False, invalid_frame=False, extra_params=None):
         payload = {'protocol_version': 5, 'request_id': str(uuid.uuid4()), 'command': {
-            'command': 'cgroup', 'params': {'version': 2, 'operation': operation}}}
+            'command': 'cgroup', 'params': {'operation': operation}}}
+        if extra_params:
+            payload['command']['params'].update(extra_params)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
             stream.settimeout(5)
             stream.connect(str(path))
@@ -183,8 +185,12 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         record('actual_limited_holder_profile', profile, os.environ.get('SIGHT_NATIVE_MINIMAL_CAPS') != '1' or
                (int(profile['CapEff'], 16) == int(profile['CapBnd'], 16) == 0xc000000000 and profile['NoNewPrivs'] == '1'))
         caps = body(call({'command': 'get_capabilities'}))
-        record('ordinary_capabilities_not_full_guarantee', caps, caps['file_syscall_read_protection']
-               and caps['file_syscall_write_protection'] and not caps['file_read_protection'] and not caps['ordinary_write_protection'])
+        record('ordinary_capabilities_not_full_guarantee', caps,
+               caps['cgroup'] == {'read': True, 'write': True, 'delete': True, 'coverage_modes': ['file_syscalls']}
+               and all(field not in caps for field in ['version', 'file_read_protection', 'ordinary_write_protection',
+                                                       'file_syscall_read_protection', 'file_syscall_write_protection']))
+        legacy = call({'command': 'get_capabilities'}, invalid_frame=True, extra_params={'version': 2})
+        record('legacy_inner_version_rejected_without_fallback', legacy, legacy.get('Err', {}).get('code') == 'invalid_frame')
         register = {'command': 'register_cgroup_target', 'params': {
             key: target[key] for key in ['kernel_boot_id', 'hierarchy', 'cgroup_id']}}
         registered = body(call(register))
@@ -198,6 +204,8 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         record('legacy_full_read_write_stays_rejected', value, value.get('Err', {}).get('code') == 'unsupported_environment')
         value = body(apply(first))
         record('first_scoped_read_write_enforced', value, ready(value, first, 1))
+        updated_caps = body(call({'command': 'get_capabilities'}))
+        record('read_write_capabilities_do_not_follow_active_rules', updated_caps, updated_caps['cgroup'] == caps['cgroup'])
         record('same_scoped_request_idempotent', body(apply(first)), ready(body(apply(first)), first, 1))
         for mode in ['root', 'fork', 'thread']:
             operation('read_denied_' + mode, 'read', 'read.txt', mode=mode)

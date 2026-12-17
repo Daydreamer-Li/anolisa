@@ -42,7 +42,7 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         print(json.dumps(report['rows'][-1], ensure_ascii=False), flush=True)
 
     def call(operation, cgroup=True):
-        command = {'command': 'cgroup', 'params': {'version': 2, 'operation': operation}} if cgroup else operation
+        command = {'command': 'cgroup', 'params': {'operation': operation}} if cgroup else operation
         request = {'protocol_version': 5, 'request_id': str(uuid.uuid4()), 'command': command}
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
             stream.settimeout(5)

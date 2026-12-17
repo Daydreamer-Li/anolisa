@@ -51,7 +51,7 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
 
     def request(operation):
         return {'protocol_version': 5, 'request_id': str(uuid.uuid4()), 'command': {
-            'command': 'cgroup', 'params': {'version': 2, 'operation': operation}}}
+            'command': 'cgroup', 'params': {'operation': operation}}}
 
     def call(operation, lost=False):
         payload = request(operation)
@@ -173,8 +173,9 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
                (int(startup_caps['CapEff'], 16) == 0xc000000000
                 and int(startup_caps['CapBnd'], 16) == 0xc000000000 and startup_caps['NoNewPrivs'] == '1'))
         caps = body(call({'command': 'get_capabilities'}))
-        record('exact_delete_capability_not_read_write', caps, caps['exact_file_delete_protection']
-               and not caps['file_read_protection'] and not caps['ordinary_write_protection'])
+        record('exact_delete_capability_not_full_read_write', caps, caps['exact_file_delete_protection']
+               and caps['cgroup']['delete'] and caps['cgroup']['coverage_modes'] == ['file_syscalls']
+               and 'version' not in caps and 'file_read_protection' not in caps)
         register = {'command': 'register_cgroup_target', 'params': {
             key: target[key] for key in ['kernel_boot_id', 'hierarchy', 'cgroup_id']}}
         registered = body(call(register))
@@ -229,6 +230,8 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
         record('stale_generation_rejected', value, value.get('Err', {}).get('code') == 'generation_conflict')
         denied('stale_generation_retains_old_protection')
         value = body(apply(second))
+        refreshed_caps = body(call({'command': 'get_capabilities'}))
+        record('capabilities_independent_of_active_policy', refreshed_caps, refreshed_caps['cgroup'] == caps['cgroup'])
         record('new_binding_version_replaces_atomically', value, ready(value, second, 2))
         old = body(get(first))
         record('old_binding_superseded_by_exact_new_id', old, old['state'] == 'superseded'

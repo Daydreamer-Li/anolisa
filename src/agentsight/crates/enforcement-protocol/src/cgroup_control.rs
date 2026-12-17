@@ -9,9 +9,6 @@ use crate::{
     PolicyMode,
 };
 
-/// cgroup 子协议版本；外层仍使用 enforcement-protocol v5。
-pub const CGROUP_CONTROL_VERSION: u16 = 2;
-
 /// 调用方明确选择的覆盖范围，不通过丢弃操作位降低完整策略的语义。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,9 +30,7 @@ impl CgroupCoverageMode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CgroupRequest {
-    /// 不支持的子协议版本在执行前拒绝。
-    pub version: u16,
-    /// 注册、查询、策略变更或撤销。
+    /// 注册、查询、策略变更或撤销；协议兼容性使用外层protocol_version。
     pub operation: CgroupOperation,
 }
 
@@ -115,12 +110,26 @@ pub struct CgroupDetachRequest {
     pub expected_generation: u32,
 }
 
+/// cgroup文件操作能力；与PID能力分开，不将普通调用承诺为完整映射覆盖。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CgroupFileCapabilities {
+    /// 在coverage_modes所列范围内支持内容读取保护。
+    pub read: bool,
+    /// 在coverage_modes所列范围内支持普通写入、追加和截断保护。
+    pub write: bool,
+    /// 支持删除保护；精确文件/目录树仍核验各自能力字段。
+    pub delete: bool,
+    /// 读写共同支持的覆盖模式；仅删除不受此列表约束，可沿用full默认值。
+    pub coverage_modes: Vec<CgroupCoverageMode>,
+}
+
 /// 能力缺省全关闭；接口可达不能代替内核拦截就绪。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CgroupCapabilities {
-    /// 支持的 cgroup 子协议。
-    pub version: u16,
+    /// cgroup操作及其覆盖范围，不能由PID health能力推断。
+    pub cgroup: CgroupFileCapabilities,
     /// 已接入的层级；空数组表示没有执行支持。
     pub hierarchies: Vec<crate::CgroupHierarchy>,
     /// 受信目标对象接入已实现。
@@ -133,14 +142,6 @@ pub struct CgroupCapabilities {
     pub exact_file_delete_protection: bool,
     /// 同挂载目录树删除保护，包含新目录项和已核验排除；不隐含目录读写能力。
     pub directory_tree_delete_protection: bool,
-    /// 读保护已具备完整准入；没有此能力不得丢弃请求中的read位。
-    pub file_read_protection: bool,
-    /// 普通写保护已具备完整准入；没有此能力不得丢弃ordinary_write位。
-    pub ordinary_write_protection: bool,
-    /// 显式file_syscalls模式的普通文件内容读取，不承诺完整映射准入。
-    pub file_syscall_read_protection: bool,
-    /// 显式file_syscalls模式的普通内容写入及截断，不承诺全部异步入口。
-    pub file_syscall_write_protection: bool,
     /// 自动涵盖所有已有及后续后代。
     pub include_descendants: bool,
     /// 新建文件及排除项的完整目录树执行能力。
@@ -287,8 +288,8 @@ pub enum CgroupResponse {
 /// 子协议校验失败；不让错误载荷触发后端副作用。
 #[derive(Debug, Error)]
 pub enum CgroupControlError {
-    /// 不支持的子协议版本。
-    #[error("unsupported cgroup control version {0}")]
+    /// 专用对象传输的版本不支持；普通cgroup控制请求不另设版本字段。
+    #[error("unsupported cgroup object version {0}")]
     UnsupportedVersion(u16),
     /// 身份或策略内容不合法。
     #[error("invalid cgroup request: {0}")]
@@ -296,19 +297,13 @@ pub enum CgroupControlError {
 }
 
 impl CgroupRequest {
-    /// 使用明确子协议版本构造请求。
+    /// 构造独立cgroup操作；外层Request负责协议版本。
     pub fn new(operation: CgroupOperation) -> Self {
-        Self {
-            version: CGROUP_CONTROL_VERSION,
-            operation,
-        }
+        Self { operation }
     }
 
     /// 核验线协议边界；目标归属、路径解析和内核能力由后端核验。
     pub fn validate(&self) -> Result<(), CgroupControlError> {
-        if self.version != CGROUP_CONTROL_VERSION {
-            return Err(CgroupControlError::UnsupportedVersion(self.version));
-        }
         match &self.operation {
             CgroupOperation::RegisterCgroupTarget(target) => target
                 .validate()

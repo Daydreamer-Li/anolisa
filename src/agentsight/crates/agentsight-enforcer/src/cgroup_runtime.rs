@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use agentsight_enforcement_protocol::{
-    CGROUP_CONTROL_VERSION, CgroupBindingState, CgroupBindingStatus, CgroupCapabilities,
-    CgroupCoverageMode, CgroupHierarchy, CgroupOperation, CgroupPolicyRequest, CgroupRequest,
+    CgroupBindingState, CgroupBindingStatus, CgroupCapabilities, CgroupCoverageMode,
+    CgroupFileCapabilities, CgroupHierarchy, CgroupOperation, CgroupPolicyRequest, CgroupRequest,
     CgroupResponse, CgroupTarget, RemoteError,
 };
 use uuid::Uuid;
@@ -113,17 +113,22 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
         match request.operation {
             CgroupOperation::GetCapabilities => {
                 Ok(CgroupResponse::Capabilities(CgroupCapabilities {
-                    version: CGROUP_CONTROL_VERSION,
+                    cgroup: CgroupFileCapabilities {
+                        read: self.worker_restart_recovery,
+                        write: self.worker_restart_recovery,
+                        delete: self.worker_restart_recovery,
+                        coverage_modes: if self.worker_restart_recovery {
+                            vec![CgroupCoverageMode::FileSyscalls]
+                        } else {
+                            Vec::new()
+                        },
+                    },
                     hierarchies: vec![CgroupHierarchy::V1Memory, CgroupHierarchy::V2Unified],
                     target_registration: true,
                     file_resolution: true,
                     kernel_enforcement: true,
                     exact_file_delete_protection: self.worker_restart_recovery,
                     directory_tree_delete_protection: self.worker_restart_recovery,
-                    file_read_protection: false,
-                    ordinary_write_protection: false,
-                    file_syscall_read_protection: self.worker_restart_recovery,
-                    file_syscall_write_protection: self.worker_restart_recovery,
                     include_descendants: true,
                     directory_tree: false,
                     pinned_restart_recovery: false,
