@@ -2,42 +2,31 @@
 
 [English](cgroup-security-integration-temp.md)
 
-> 普通拦截交付，个人fork分支`feature/sight/cgroup-file-guard`，代码/测试基线`8f4a07e5e`。请使用该提交或更新版本重新构建；不要复用初始删除版二进制。不是正式发布，不承诺完整读写准入；提PR前只移除本临时文档及英文配套，保留实现代码。
+> 适用`feature/sight/cgroup-file-guard`分支，代码基线`8f4a07e5e`或更新版本。构建后用于联调，非正式发布；提PR前移除本临时文档及英文配套。
 
-本版已精简普通路径的冗余处理：提交逻辑与审计状态按职责收敛，复用已核验的对象身份，不重复读取元数据；移除不纳入交付的完整准入实验扩展。安全校验、失败保旧和回归测试保持。
+## 1. 已实现功能
 
-## 1. 本次可联调范围
+- 支持`v1_memory`和`v2_unified`，同一实例不混用；覆盖登记根及已有、新建后代。
+- 普通读写：显式选择`coverage_mode=file_syscalls`，拦截普通文件读写、追加和截断，包括策略安装前已打开的FD；不冻结业务。
+- 删除防护：精确文件和同挂载目录树。目录覆盖新文件/子目录，支持精确名称及已有子树排除；精确文件不接受排除项。
+- 单活动Binding：新版本原子替换、失败保旧、旧解绑不影响新版本、查询、显式解绑与释放。
+- 容器重建：更新可信配置后登记新身份，无需重启Sight；enforcer工作进程重启保留原登记和防护。
+- 拒绝审计：内核真实事件关联Binding版本，支持分页、丢失检测，工作进程重启保留记录。
 
-- 支持 `v1_memory` / `v2_unified`，同一执行实例不混用，绑定容器根及全部后代。
-- 默认支持文件、同挂载目录树的**仅删除**防护。显式`coverage_mode=file_syscalls`支持普通文件读写及截断，包括安装前已打开的FD；不冻结业务。
-- 目录支持新文件、新子目录、精确名称排除和已有目录子树排除。精确文件不接受排除项。
-- 每容器一份活动 Binding；更新、失败保旧、迟到旧解绑、显式撤销和 enforcer 工作进程重启已验证。
-- **当前不开放**full完整读写准入、已有映射保证、全部异步入口、跨挂载/符号链接拓扑、整个 sidecar 重启恢复；这不是“永久无法实现”的结论。测试过的io_uring UNLINKAT不代表任意异步操作全覆盖。本版已实现有界拒绝审计，不代表所有允许访问或永久存档。
+### 能力边界
 
-### 能力边界与未完成项归属
+| 未实现或限制 | 当前行为 |
+| --- | --- |
+| 完整读写安全准入 | file_read_protection/ordinary_write_protection=false，full包含读写时拒绝；已有映射仍可能直接访问 |
+| 其他文件入口及在途操作 | 全部异步、未列出的ioctl/特殊文件系统操作不保证覆盖；已授权操作、已读数据和已完成修改不能追回 |
+| 整个持有者/sidecar退出连续性 | 不保证持续防护或恢复；只保证持有者存活时的worker重启 |
+| 任意文件拓扑 | 跨挂载、符号链接、特殊文件及目录既有硬链接拒绝；精确对象被替换或身份变化后须重新apply，不自动跟踪 |
+| 文件目录深度 | 祖先匹配最多64层，超深/身份未知保守拒绝，可能影响目标的超深目录访问 |
+| 无限更新/自动安全回收 | 最多8个根（含历史根）、256条Binding记录；规则/边界与持有引用各4096，历史代际计入；策略元数据512KiB，满容量拒绝 |
+| 保护范围外的访问 | 迁出根、外部服务代执行、同进程多Session不自动覆盖；业务不能取得或篡改控制资源 |
+| 完整审计与性能保证 | 不记录全部允许访问或自动永久存档，不保证无丢失历史；不承诺零开销或未经验证的生产性能 |
 
-结论：Sight已经实现普通读写防护，但完整读写安全准入没有完成。缺口同时包含Sight待研发逻辑和目标内核候选路径的实际限制，不能全部归因为ACS，也不能说代码已经齐全、只差打开开关。
-
-| 项目 | 当前交付状态 | 判断与后续责任 |
-| --- | --- | --- |
-| 普通文件读写、已有FD、截断、同挂载目录删除 | 已实现，按声明范围本机验证 | 使用file_syscalls或仅删除模式；ACS部署另行验收 |
-| 容器重建后重新登记、worker重启保留防护 | 已实现，有限范围验证 | 可信接入方更新真实配置；Sight不重启，历史根占用八槽上限，不承诺无限重建 |
-| 完整映射清单和检查到提交的竞态控制 | Sight尚未实现完整安全方案 | 必须核验既有映射，并控制检查期间新mmap/mprotect、fork和迁入任务的竞态，不能用无锁扫描代替；存在危险映射时可以拒绝准入，不是强行撤销映射 |
-| 全部异步入口及此前已授权I/O | Sight尚未实现/完整覆盖未验证 | 需逐入口解决请求归属、在途操作对账及生效边界，不能用一个UNLINKAT测试概括 |
-| 任意文件拓扑及对象替换 | 本版不保证 | 跨挂载/符号链接/特殊文件和目录既有硬链接明确拒绝；精确对象被外部替换后须重新apply。目录祖先最多64层，超深或身份未知会保守拒绝，可能影响目标的超深目录访问 |
-| 锁保护内存映射读取候选机制 | 本机5.10候选路径受阻，其他路线未排除 | raw/普通LSM/sleepable LSM均拒绝bpf_find_vma，task_vma缺BTF；Sight先确定安全路线，平台核实所需机制，Sight仍须实现完整清单和检查到生效的竞态控制。不能断言必须升级或升级即可解决 |
-| 有界拒绝审计 | 已实现并验证 | 内核真实对象关联绑定版本，分页/丢失检测及worker重启保留；不是持久无丢失完整审计 |
-| 整个Sight持有者/sidecar退出连续性、安全回收 | 本阶段未交付，不是已证明做不到 | 需可靠对象保活、状态恢复/接管和旧代际回收机制；现有pin不足以保证，不把FD长期托管转给SecCore |
-
-完整准入探索只保留已验证限制，不随普通交付打包实验入口。本机sleepable钩子对照可用、锁保护VMA候选不可用；不能推广到全部5.10/ACS，也不能说所有方案都不可行。
-
-不能承诺的本质边界：文件规则不能收回已经读入内存的数据或撤销已完成的修改；现有文件LSM钩子不能逐次检查CPU对已有映射的直接访问。安全准入须先排除危险映射或拒绝安装，不能把“安装成功”当作已消除它们。只保护登记根及后代；迁出根、外部服务代执行和同进程Session隔离不因cgroup绑定自动覆盖。控制资源可被业务直接篡改的部署也不能承诺可靠防护。
-
-不影响正常业务的约束不降低：不冻结全业务、不擅自改UID/权限/启动，不误拦非目标或未禁止操作；策略禁止的访问返回拒绝是预期效果。不是零性能开销承诺，当前小规模观察不足以证明生产性能。
-
-本次交付仅接受已声明范围的READY。业务若要求完整映射/异步覆盖，当前full读写必须返回unsupported_environment，不应用普通模式替代验收。
-
-详细字段与错误码以[接口契约](acs-cgroup-seccore-interface_zh.md)为准。
+完整字段和错误码见[接口契约](acs-cgroup-seccore-interface_zh.md)。
 
 ## 2. 启动前准备
 
@@ -79,9 +68,9 @@ cargo build -p agentsight-enforcer --bins --example cgroup_file_guard --features
 
 `trusted_uid` 是控制客户端实际 UID；部署配置中的内部 target 不等于普通注册请求。配置最大 32 KiB，目标最多 8 个。`view` 是业务路径解析根：策略 `/secret.txt` 解析为该根下的对象。`root_level` 是完整内核层级，不是局部挂载深度。
 
-容器新建/重建后，可信部署方以同路径原子替换私有配置，再发精简登记请求。未知根登记会重新读取并完整核验配置，无需重启持有者或工作进程；同一已知根重试仍核验保留对象，不依赖新配置。刷新只增加新根，不能改变 `trusted_uid`、`pin_directory` 或已有实例/视图。配置删除旧条目不会解绑，仍需显式 detach/release。旧根槽不复用，八根上限包含持有者生命期内保留的旧根，超限拒绝，不可声称无限容器重建支持。
+容器重建后，可信接入方原子更新同路径私有配置，再登记新cgroup身份。Sight核验新对象并生成新registration_id，无需重启。旧实例仍需显式detach/release，配置移除不自动解绑；刷新不能改变trusted_uid、pin_directory或已有实例/视图。
 
-部署侧先预设足够 memlock，再以前述目录与真实配置启动。本机受限 BPF/PERFMON 对照在 64 MiB 上限下加载失败、继承不限上限后通过；这是实验条件，不推荐把不限值或 64 MiB 直接当生产默认，也不代表预分配内存。
+部署侧预设并验证足够的memlock后启动，不使用固定上限作为容量保证：
 
 ```bash
 AGENTSIGHT_CGROUP_CONFIG=/run/agentsight/cgroup-deployment.json \
@@ -89,7 +78,7 @@ AGENTSIGHT_ENFORCER_SOCKET=/run/agentsight/enforcer.sock \
 ./target/debug/agentsight-enforcer
 ```
 
-该进程是 Sight 持有者，会启动提供 UDS 的 enforcer 子进程。仅子进程重启可保留状态，停止持有者超出本次连续性保证。Socket 为 `0660`，客户端还须具备文件访问权限并匹配 `trusted_uid`；联调可先用同 UID，生产隔离仍须保证业务容器拿不到控制通道。
+该进程是 Sight 持有者，会启动提供 UDS 的 enforcer 子进程。仅子进程重启可保留状态，停止持有者超出本次连续性保证。Socket为0660，客户端须具备访问权限并匹配trusted_uid；不额外识别SecCore进程或按租户划分Binding权限。业务容器不能取得控制通道。
 
 ## 3. 控制协议与调用顺序
 
@@ -110,7 +99,7 @@ AGENTSIGHT_ENFORCER_SOCKET=/run/agentsight/enforcer.sock \
 
 | 顺序 / operation.command | operation.params | 结果 |
 | --- | --- | --- |
-| `get_capabilities` | 不传 | 核验对应删除能力、目标/文件/内核/后代及进程恢复能力 |
+| `get_capabilities` | 不传 | 核验所需读写/删除、对象、后代、恢复及审计能力 |
 | `register_cgroup_target` | kernel_boot_id、hierarchy、cgroup_id；root_level 可选 | 保存 Sight 返回的 registration_id，登记不等于保护生效 |
 | `apply_cgroup_file_policy` | 下方策略对象 | 首次 expected_generation=0，保存成功 generation |
 | `get_binding` / `list_bindings` | get 传 binding_id；list 不传 | 查询真实状态，响应丢失后先对账 |
@@ -164,7 +153,7 @@ AGENTSIGHT_ENFORCER_SOCKET=/run/agentsight/enforcer.sock \
 | generation_conflict / binding_conflict | 先查询，再决定更新 |
 | 超时、EOF、commit_indeterminate | 结果未知，先 get/list，再决定同请求重试；不生成新 Binding 或先解绑 |
 
-审计若是安全侧硬要求，核验audit_ready及查询页的history_lost/kernel_dropped/malformed_events。audit_ready=true只表示拒绝通道当前正常，不代表永久无丢失存档。不要因全局 gaps 有读写缺口而误拒绝已支持的仅删除场景，也不要忽略请求中真正需要的能力。
+审计有要求时，同时检查audit_ready和查询页的丢失字段；audit_ready=true只表示当前拒绝通道正常。
 
 ### 拒绝审计查询
 
@@ -191,4 +180,4 @@ python3 crates/agentsight-enforcer/tests/cgroup_syscall_native_live.py target/de
 
 需在可创建隔离 cgroup/namespace、已启用 BPF-LSM 的测试机运行，删除夹具还需 `cc`。夹具只操作随机 cgroup 和合成文件，退出自身进程、卸载非 pinned hooks，保留结果及空目录。三个脚本加 `--v2` 可测统一树；不要求 ACS 切换层级。
 
-已验证：普通读写/拒绝审计闭环v1/v2各112项（含旧cgroup销毁、同路径重建、旧身份拒绝和新身份重新保护）、精确删除/配置刷新/拒绝审计各92项、目录删除各38项。普通读写夹具保留已有映射仍可访问的缺口证据；不计入完整保证。接管扩展30项验证新增截断钩子缺失时拒绝并保留旧规则，不自动清场。八个内核maps包括审计ring/丢失计数，旧pins缺新map时拒绝且不清场。ACS真容器、SecCore客户端、全部异步入口及完整读写仍需分别验收。不要直接用于未核验的生产防护。
+以上功能已在本机Linux 5.10的v1/v2验证；ACS实际部署需独立验收。旧pins缺少当前map/钩子或ABI不符时拒绝接管，不自动清场。

@@ -2,40 +2,29 @@
 
 [中文版](cgroup-security-integration-temp_zh.md)
 
-> Ordinary-interception delivery on personal-fork branch `feature/sight/cgroup-file-guard`, code/test baseline `8f4a07e5e`. Rebuild this commit or a newer revision; do not reuse the initial deletion-only binary. Not a release or full read/write admission. Remove only this temporary guide pair before opening a PR; retain implementation code.
+> For branch `feature/sight/cgroup-file-guard`, code baseline `8f4a07e5e` or newer. Build for integration testing; not a release. Remove this temporary guide pair before opening a PR.
 
-This delivery simplifies ordinary-path handling: commit logic and audit status are grouped by responsibility, verified object identities are reused without duplicate metadata reads, and full-admission experiments outside this delivery are removed. Safety checks, failed-update retention and regressions remain.
+## 1. Implemented features
 
-## 1. Integration scope
+- Supports v1_memory and v2_unified, not mixed in one instance; covers registered roots and existing/new descendants.
+- Ordinary I/O: explicit coverage_mode=file_syscalls denies file reads, writes, append and truncation, including previously opened FDs, without freezing business tasks.
+- Deletion: exact files and same-mount directory trees. Directories cover new files/subdirectories and exact-name/existing-subtree exclusions; exact files do not accept exclusions.
+- One active Binding: atomic version replacement, failed-update retention, old-detach isolation, queries, explicit detach and release.
+- Container recreation: update trusted configuration and register the new identity without restarting Sight. Enforcer-worker restart retains registration and protection.
+- Denial auditing: real kernel events associate with Binding versions, with pagination, loss detection and worker-restart retention.
 
-- `v1_memory` / `v2_unified`, not mixed within one execution instance; container roots and their descendants.
-- Deletion only by default for exact files and same-mount trees. Explicit `coverage_mode=file_syscalls` supports ordinary file reads/writes and truncation, including previously opened FDs, without business freezing.
-- Directory rules cover new files/directories, exact-name exclusions and existing directory-subtree exclusions. Exact files do not accept exclusions.
-- One active Binding per container. Updates, failed-update retention, old-detach isolation, explicit detach and enforcer-worker restart have been tested.
-- **Not currently enabled:** full read/write admission, existing-mapping guarantees, all asynchronous paths, cross-mount/symlink topology and whole-sidecar recovery. This is not a finding that they are permanently impossible. Tested io_uring UNLINKAT does not establish all asynchronous operations. This delivery implements bounded denial auditing, not every allowed access or permanent storage.
+### Capability boundaries
 
-### Capability boundaries and remaining ownership
-
-Sight implements ordinary file protection, but complete read/write admission remains unfinished. Gaps include both unimplemented Sight logic and actual limitations of candidate kernel paths. They cannot all be attributed to ACS, nor described as completed code awaiting a switch.
-
-| Item | Delivery status | Assessment and ownership |
-| --- | --- | --- |
-| Ordinary file I/O, held FDs, truncation and same-mount directory deletion | Implemented and verified on the host within declared scope | Use file_syscalls or deletion-only mode; ACS deployment requires separate acceptance |
-| Re-registration after recreation and worker-restart retention | Implemented within bounded scope | Trusted integration updates real configuration; Sight stays running. Historical roots count against eight slots; unlimited recreation is not guaranteed |
-| Complete mapping inventory and check-to-commit race control | Sight has not implemented a complete safe design | Must inventory existing mappings and control races involving new mmap/mprotect, forks and incoming tasks during admission; unlocked scans are insufficient. Unsafe mappings may cause admission rejection, not forced revocation |
-| All asynchronous entry points and preauthorized I/O | Unimplemented in Sight / complete coverage unverified | Request attribution, in-flight reconciliation and effective-time boundaries need per-entry design; one UNLINKAT test is insufficient |
-| Arbitrary topology and object replacement | Not guaranteed in this delivery | Cross-mount/symlink/special-file and preexisting tree hard-link layouts reject. Externally replaced exact objects need reapply. Directory ancestry is bounded at 64 levels; deeper or unknown identities conservatively deny and may affect deep-directory access by target tasks |
-| Locked VMA-reader candidate mechanisms | Blocked on this 5.10 host; alternatives not ruled out | raw/ordinary LSM/sleepable LSM reject bpf_find_vma and task_vma lacks BTF. Sight must first establish a safe design, the platform must verify required mechanisms, and Sight still needs inventory and check-to-commit race control. Neither mandatory upgrading nor upgrading alone is established |
-| Bounded denial auditing | Implemented and verified | Kernel objects associate with Binding versions; pagination, loss detection and worker-restart retention are not persistent lossless complete auditing |
-| Whole-holder/sidecar continuity and safe reclamation | Not delivered; not proven impossible | Reliable object retention, restoration/adoption and old-generation reclamation are needed. Existing pins are insufficient; do not transfer long-lived FD retention to SecCore |
-
-Full-admission exploration is retained as verified limitation evidence, not experimental runtime entries in the ordinary delivery. The host sleepable control works while locked-VMA candidates do not; this neither generalizes to all 5.10/ACS nodes nor rules out all designs.
-
-Intrinsic limits: file rules cannot retract data already read into memory or undo completed modifications. Existing file LSM hooks do not check every CPU access through an existing mapping. Admission must exclude unsafe mappings or reject installation, not treat installation as eliminating them. Scope covers registered roots and descendants only; outside-root migration, external execution services and same-process Session isolation are not automatically covered. Deployments where business code can tamper with control resources cannot promise reliable enforcement.
-
-Normal-business constraints remain: no whole-business freezing, unrequested UID/permission/startup changes, or denial of unrelated targets/operations. Denying policy-prohibited access is intended. There is no zero-overhead promise, and the bounded observation does not establish production performance.
-
-READY applies only to declared coverage. If complete mapping/asynchronous protection is required, full read/write remains unsupported_environment; ordinary mode is not a substitute for acceptance.
+| Unimplemented or limited | Current behavior |
+| --- | --- |
+| Full read/write admission | file_read_protection/ordinary_write_protection=false; full requests containing read/write reject. Existing mappings may still access contents |
+| Other file entry points and in-flight operations | All asynchronous paths and unlisted ioctl/special-filesystem operations are not guaranteed; preauthorized operations, already-read data and completed changes cannot be retracted |
+| Whole-holder/sidecar exit continuity | Continuous protection or recovery is not guaranteed; only worker restart with a live holder is covered |
+| Arbitrary file topology | Cross-mount, symlink, special-file and preexisting tree hard-link layouts reject. Replaced exact objects or changed identities need reapply; there is no automatic tracking |
+| File-directory depth | Ancestry is bounded at 64 levels; deeper/unknown identities conservatively deny and may affect deep-directory access by target tasks |
+| Unlimited updates/automatic safe reclamation | Eight roots including history, 256 Binding records, 4096 rules/boundaries and 4096 held references including history, and 512 KiB policy metadata. Exhaustion rejects |
+| Outside-scope access | Outside-root migration, external execution services and same-process Session isolation are not automatically covered. Business tasks must not access/tamper with control resources |
+| Complete audit/performance guarantees | Not all allows or automatic permanent storage, no lossless-history guarantee, no zero-overhead or unverified production-performance promise |
 
 See the [interface contract](acs-cgroup-seccore-interface_zh.md) for complete fields and error codes.
 
@@ -79,9 +68,9 @@ Prepare a private control directory owned by Sight and not writable by others, a
 
 `trusted_uid` is the control client's effective UID. The configuration's internal target is not the public registration request. Configuration is limited to 32 KiB and eight targets. `view` is the business path-resolution root: `/secret.txt` resolves beneath it. `root_level` is the full kernel hierarchy level, not scoped mount depth.
 
-For a new/recreated container, the trusted deployment source atomically replaces the private configuration at the same path, then sends the minimal registration request. An unknown-root registration reloads and fully verifies configuration without restarting the holder or worker. Known-root retries verify retained objects independently of new configuration. Refresh only adds roots; it cannot change `trusted_uid`, `pin_directory`, or an existing instance/view. Omitting old entries does not detach them: explicit detach/release remains necessary. Root slots are not reused; the eight-root limit includes historical roots retained during the holder's lifetime. Capacity exhaustion rejects the request, not unlimited container-recreation support.
+After recreation, the trusted integration source atomically updates private configuration at the same path, then registers the new cgroup identity. Sight verifies new objects and generates a new registration_id without restarting. Explicit detach/release remains necessary for the old instance; omission does not detach. Refresh cannot change trusted_uid, pin_directory or an existing instance/view.
 
-Preset sufficient memlock at deployment, then start with the prepared directory and real configuration. The restricted BPF/PERFMON test failed loading at 64 MiB and passed with an inherited unlimited ceiling; these are experimental conditions, not production defaults or preallocated memory.
+Preset and verify sufficient memlock before startup; no fixed ceiling establishes capacity:
 
 ```bash
 AGENTSIGHT_CGROUP_CONFIG=/run/agentsight/cgroup-deployment.json \
@@ -89,7 +78,7 @@ AGENTSIGHT_ENFORCER_SOCKET=/run/agentsight/enforcer.sock \
 ./target/debug/agentsight-enforcer
 ```
 
-This process is the Sight holder and starts an enforcer child that serves the UDS. Only child restart retains state; stopping the holder is outside the continuity guarantee. The socket is `0660`; clients need filesystem access and the configured `trusted_uid`. Same-UID testing is possible, but production isolation must prevent business containers from accessing control transport.
+This process is the Sight holder and starts an enforcer child that serves the UDS. Only child restart retains state; stopping the holder is outside the continuity guarantee. The socket is 0660; clients need filesystem access and the configured trusted_uid. There is no additional SecCore-process or per-tenant Binding authorization. Business containers must not access control transport.
 
 ## 3. Control protocol and sequence
 
@@ -110,7 +99,7 @@ Replace `operation` below and use a new `request_id` per call:
 
 | operation.command | operation.params | Result |
 | --- | --- | --- |
-| `get_capabilities` | Omit | Verify the required deletion, target/file/kernel/descendant and process-recovery capabilities |
+| `get_capabilities` | Omit | Verify required read/write/deletion, object, descendant, recovery and audit capabilities |
 | `register_cgroup_target` | kernel_boot_id, hierarchy, cgroup_id; optional root_level | Save Sight's registration_id; registration is not enforcement |
 | `apply_cgroup_file_policy` | Policy below | First expected_generation=0; save successful generation |
 | `get_binding` / `list_bindings` | get: binding_id; list: omit | Query real state; reconcile lost replies first |
@@ -164,7 +153,7 @@ Success data is `result.Ok.data.data`. Check `result.Ok.response=cgroup` and `re
 | generation_conflict / binding_conflict | Query before updating |
 | Timeout, EOF, commit_indeterminate | Unknown outcome; get/list first, then decide whether to retry the same request; do not create a new Binding or detach first |
 
-If audit is mandatory, verify audit_ready and page history_lost/kernel_dropped/malformed_events. audit_ready=true means the denial channel is healthy now, not permanent lossless storage. Global read/write gaps must not incorrectly reject a supported deletion-only request, nor excuse missing capabilities actually required by the request.
+If audit is required, check audit_ready and page loss fields together; audit_ready=true only means the denial channel is healthy now.
 
 ### Denial audit queries
 
@@ -191,4 +180,4 @@ python3 crates/agentsight-enforcer/tests/cgroup_syscall_native_live.py target/de
 
 Run on a test machine permitting isolated cgroups/namespaces and active BPF-LSM, with `cc` for the deletion fixture. Fixtures touch random cgroups/synthetic files, exit owned processes, unload non-pinned hooks and retain evidence/empty directories. Add `--v2` for the unified hierarchy; ACS migration is not required.
 
-Verified per hierarchy: 112 ordinary-read/write and denial-audit checks (including old-root destruction, same-path recreation, stale-identity rejection and new-identity enforcement), 92 exact-deletion/configuration-refresh/denial-audit checks and 38 directory-deletion checks. The ordinary fixture retains evidence that existing mappings remain accessible; this is not a full guarantee. Thirty takeover checks verify that missing truncation hooks reject adoption while retaining old rules, never automatically clearing pins. Eight kernel maps include the audit ring/loss counter; adoption rejects old pins missing new maps without clearing them. Actual ACS containers, the SecCore client, all asynchronous paths and complete read/write support require separate acceptance. Do not use as unverified production protection.
+These features were verified on the host's Linux 5.10 v1/v2 setup; actual ACS deployment requires separate acceptance. Old pins missing current maps/hooks or with incompatible ABI reject adoption, without automatic clearing.
