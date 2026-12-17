@@ -2,7 +2,9 @@
 
 [English](cgroup-security-integration-temp.md)
 
-> 仅供个人 fork 的 `feature/sight/cgroup-file-guard` 分支联调，代码/测试基线 `eb92dc2dd`。请使用该提交或本分支更新版本并重新构建；初始 `7fcfaa210` 不含普通读写扩展。不是发布版；提 PR 前移除本临时文档及英文配套，不回退实现代码。
+> 普通拦截交付，个人fork分支`feature/sight/cgroup-file-guard`，代码/测试基线`8f4a07e5e`。请使用该提交或更新版本重新构建；不要复用初始删除版二进制。不是正式发布，不承诺完整读写准入；提PR前只移除本临时文档及英文配套，保留实现代码。
+
+本版已精简普通路径的冗余处理：提交逻辑与审计状态按职责收敛，复用已核验的对象身份，不重复读取元数据；移除不纳入交付的完整准入实验扩展。安全校验、失败保旧和回归测试保持。
 
 ## 1. 本次可联调范围
 
@@ -10,7 +12,30 @@
 - 默认支持文件、同挂载目录树的**仅删除**防护。显式`coverage_mode=file_syscalls`支持普通文件读写及截断，包括安装前已打开的FD；不冻结业务。
 - 目录支持新文件、新子目录、精确名称排除和已有目录子树排除。精确文件不接受排除项。
 - 每容器一份活动 Binding；更新、失败保旧、迟到旧解绑、显式撤销和 enforcer 工作进程重启已验证。
-- **不支持**full完整读写准入、已有映射保证、全部异步入口、跨挂载/符号链接拓扑、整个 sidecar 重启恢复。测试过的 io_uring UNLINKAT 不代表任意异步操作全覆盖；审计仍不可用。
+- **当前不开放**full完整读写准入、已有映射保证、全部异步入口、跨挂载/符号链接拓扑、整个 sidecar 重启恢复；这不是“永久无法实现”的结论。测试过的io_uring UNLINKAT不代表任意异步操作全覆盖。本版已实现有界拒绝审计，不代表所有允许访问或永久存档。
+
+### 能力边界与未完成项归属
+
+结论：Sight已经实现普通读写防护，但完整读写安全准入没有完成。缺口同时包含Sight待研发逻辑和目标内核候选路径的实际限制，不能全部归因为ACS，也不能说代码已经齐全、只差打开开关。
+
+| 项目 | 当前交付状态 | 判断与后续责任 |
+| --- | --- | --- |
+| 普通文件读写、已有FD、截断、同挂载目录删除 | 已实现，按声明范围本机验证 | 使用file_syscalls或仅删除模式；ACS部署另行验收 |
+| 容器重建后重新登记、worker重启保留防护 | 已实现，有限范围验证 | 可信接入方更新真实配置；Sight不重启，历史根占用八槽上限，不承诺无限重建 |
+| 完整映射清单和检查到提交的竞态控制 | Sight尚未实现完整安全方案 | 必须核验既有映射，并控制检查期间新mmap/mprotect、fork和迁入任务的竞态，不能用无锁扫描代替；存在危险映射时可以拒绝准入，不是强行撤销映射 |
+| 全部异步入口及此前已授权I/O | Sight尚未实现/完整覆盖未验证 | 需逐入口解决请求归属、在途操作对账及生效边界，不能用一个UNLINKAT测试概括 |
+| 任意文件拓扑及对象替换 | 本版不保证 | 跨挂载/符号链接/特殊文件和目录既有硬链接明确拒绝；精确对象被外部替换后须重新apply。目录祖先最多64层，超深或身份未知会保守拒绝，可能影响目标的超深目录访问 |
+| 锁保护内存映射读取候选机制 | 本机5.10候选路径受阻，其他路线未排除 | raw/普通LSM/sleepable LSM均拒绝bpf_find_vma，task_vma缺BTF；Sight先确定安全路线，平台核实所需机制，Sight仍须实现完整清单和检查到生效的竞态控制。不能断言必须升级或升级即可解决 |
+| 有界拒绝审计 | 已实现并验证 | 内核真实对象关联绑定版本，分页/丢失检测及worker重启保留；不是持久无丢失完整审计 |
+| 整个Sight持有者/sidecar退出连续性、安全回收 | 本阶段未交付，不是已证明做不到 | 需可靠对象保活、状态恢复/接管和旧代际回收机制；现有pin不足以保证，不把FD长期托管转给SecCore |
+
+完整准入探索只保留已验证限制，不随普通交付打包实验入口。本机sleepable钩子对照可用、锁保护VMA候选不可用；不能推广到全部5.10/ACS，也不能说所有方案都不可行。
+
+不能承诺的本质边界：文件规则不能收回已经读入内存的数据或撤销已完成的修改；现有文件LSM钩子不能逐次检查CPU对已有映射的直接访问。安全准入须先排除危险映射或拒绝安装，不能把“安装成功”当作已消除它们。只保护登记根及后代；迁出根、外部服务代执行和同进程Session隔离不因cgroup绑定自动覆盖。控制资源可被业务直接篡改的部署也不能承诺可靠防护。
+
+不影响正常业务的约束不降低：不冻结全业务、不擅自改UID/权限/启动，不误拦非目标或未禁止操作；策略禁止的访问返回拒绝是预期效果。不是零性能开销承诺，当前小规模观察不足以证明生产性能。
+
+本次交付仅接受已声明范围的READY。业务若要求完整映射/异步覆盖，当前full读写必须返回unsupported_environment，不应用普通模式替代验收。
 
 详细字段与错误码以[接口契约](acs-cgroup-seccore-interface_zh.md)为准。
 
@@ -89,6 +114,7 @@ AGENTSIGHT_ENFORCER_SOCKET=/run/agentsight/enforcer.sock \
 | `register_cgroup_target` | kernel_boot_id、hierarchy、cgroup_id；root_level 可选 | 保存 Sight 返回的 registration_id，登记不等于保护生效 |
 | `apply_cgroup_file_policy` | 下方策略对象 | 首次 expected_generation=0，保存成功 generation |
 | `get_binding` / `list_bindings` | get 传 binding_id；list 不传 | 查询真实状态，响应丢失后先对账 |
+| `get_cgroup_audit` | after_sequence（首次0）、limit（1–64） | 有界拒绝事件分页，使用next_sequence续读 |
 | `detach_cgroup_file_policy` | registration_id、binding_id、expected_generation | 明确撤销该 Binding |
 | `release_cgroup_target` | registration_id | 解绑后释放；活动 Binding 存在时拒绝 |
 
@@ -138,7 +164,13 @@ AGENTSIGHT_ENFORCER_SOCKET=/run/agentsight/enforcer.sock \
 | generation_conflict / binding_conflict | 先查询，再决定更新 |
 | 超时、EOF、commit_indeterminate | 结果未知，先 get/list，再决定同请求重试；不生成新 Binding 或先解绑 |
 
-审计若是安全侧硬要求，还需要 `audit_ready=true`；当前不具备。不要因全局 gaps 有读写缺口而误拒绝已支持的仅删除场景，也不要忽略请求中真正需要的能力。
+审计若是安全侧硬要求，核验audit_ready及查询页的history_lost/kernel_dropped/malformed_events。audit_ready=true只表示拒绝通道当前正常，不代表永久无丢失存档。不要因全局 gaps 有读写缺口而误拒绝已支持的仅删除场景，也不要忽略请求中真正需要的能力。
+
+### 拒绝审计查询
+
+operation为`{"command":"get_cgroup_audit","params":{"after_sequence":0,"limit":64}}`，成功内部response=audit，数据含events、next_sequence、oldest_sequence、history_lost、kernel_dropped、malformed_events。事件包含登记/Binding/策略版本、generation、monotonic时间、实际inode/dev/分配代际、内核PID/TID、操作位及EPERM；新对象无inode时parent_identity=true表示父目录。没有文件内容或不可信路径，不用PID鉴权。
+
+内核ring16KiB、持有者最近128项、每页最多64项。游标过旧明确history_lost；内核丢失或格式/版本关联异常使audit_ready=false，文件规则和generation不受影响。worker重启保留缓存，整个持有者退出不保证历史。调用方需要持久审计时主动分页保存、检查缺口；无丢失完整历史不是本版保证。
 
 ## 5. 联调验收清单
 
@@ -159,4 +191,4 @@ python3 crates/agentsight-enforcer/tests/cgroup_syscall_native_live.py target/de
 
 需在可创建隔离 cgroup/namespace、已启用 BPF-LSM 的测试机运行，删除夹具还需 `cc`。夹具只操作随机 cgroup 和合成文件，退出自身进程、卸载非 pinned hooks，保留结果及空目录。三个脚本加 `--v2` 可测统一树；不要求 ACS 切换层级。
 
-已验证：普通读写闭环v1/v2各100项（含旧cgroup销毁、同路径重建、旧身份拒绝和新身份重新保护）、精确删除/配置刷新各91项、目录删除各38项。普通读写夹具保留已有映射仍可访问的缺口证据；不计入完整保证。接管扩展30项验证新增截断钩子缺失时拒绝并保留旧规则，不自动清场。ACS 真容器、SecCore 客户端、全部异步入口及完整读写仍需分别验收。不要直接用于未核验的生产防护。
+已验证：普通读写/拒绝审计闭环v1/v2各112项（含旧cgroup销毁、同路径重建、旧身份拒绝和新身份重新保护）、精确删除/配置刷新/拒绝审计各92项、目录删除各38项。普通读写夹具保留已有映射仍可访问的缺口证据；不计入完整保证。接管扩展30项验证新增截断钩子缺失时拒绝并保留旧规则，不自动清场。八个内核maps包括审计ring/丢失计数，旧pins缺新map时拒绝且不清场。ACS真容器、SecCore客户端、全部异步入口及完整读写仍需分别验收。不要直接用于未核验的生产防护。
