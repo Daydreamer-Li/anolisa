@@ -16,6 +16,75 @@ SecCore 负责发现与生命周期，发送容器根 cgroup 和策略；Sight �
 
 不要求主容器共享 PID namespace、增加权限或降低现有权限。若实际权限允许迁出受控根或修改防护资源，必须报告覆盖缺口，不能承诺任意配置下都安全。
 
+### 1.1 PID 与 cgroup 的调用区别
+
+两种接口复用同一 enforcer UDS 和外层协议 v5，但目标身份、命令及返回不同。由请求命令选择执行链路，不通过 capabilities 开关选择，不自动互相回退。
+
+| 项目 | PID 接口 | cgroup 接口 |
+| --- | --- | --- |
+| 保护目标 | `root_pid` + `process_start_time` 标识的进程树 | 受信登记的 cgroup 根及已有、新建后代 |
+| 能力查询 | 外层 `command.command=health`，无params | 外层 `command.command=cgroup`，子协议 `operation.command=get_capabilities` |
+| 能力返回 | `result.Ok.response=health`，读取 `result.Ok.data.capabilities`，同时核对 `ready` 和 `backend` | 外层 `result.Ok.response=cgroup`、内层 `result.Ok.data.response=capabilities`，读取 `result.Ok.data.data` |
+| 下发命令 | 外层 `apply_policy_leased` | `cgroup` 子协议内的 `apply_cgroup_file_policy` |
+| 下发参数位置 | `command.params.request` 为ApplyPolicy，另带 `command.params.required_subscription_id` | `command.params.operation.params` 为CgroupPolicyRequest，字段见§5 |
+| 前置调用 | `subscribe_required_violations` 建立并保持有效证据订阅，再使用其subscription_id下发；无租约的 `apply_policy` 被拒绝 | 先登记真实目标取得registration_id，无需PID证据订阅租约 |
+| 成功返回 | `result.Ok.response=applied`，`result.Ok.data` 为PID Binding | 内层 `response=binding`，载荷为CgroupBindingStatus，核对实例、模式、代际及coverage_ready |
+| 查询/撤销 | 外层 `list_bindings` / `detach_agent` | 子协议 `get_binding` / `list_bindings` / `detach_cgroup_file_policy` / `release_cgroup_target` |
+| 普通读写模式 | ApplyPolicy没有 `coverage_mode`；按PID后端能力判断 | 当前读写须显式 `coverage_mode=file_syscalls`；不是文件kind或Linux权限 |
+
+例如，PID能力查询的command对象是 `{"command":"health"}`；cgroup能力查询是 `{"command":"cgroup","params":{"version":2,"operation":{"command":"get_capabilities"}}}`。两者共用protocol_version/request_id字段；调用PID时替换整个command对象，不再套cgroup子协议封装。不能把PID的health当作cgroup防护就绪证明。
+
+### 1.2 PID 下发字段定义
+
+以下字段描述现有 `apply_policy_leased`，不改变旧PID接口。`command.params`包含 `request` 对象和 `required_subscription_id`；PID进程号及启动时间须能由所选后端识别，不能直接假定跨容器局部PID等于后端PID。
+
+| 字段路径（相对command.params） | JSON类型 | 定义 |
+| --- | --- | --- |
+| `required_subscription_id` | string UUID，必填 | 有效required证据订阅的ID，来自仍保持连接的订阅；不是Binding或Session ID |
+| `request.binding_id` | string UUID，必填 | 此PID策略绑定的稳定ID |
+| `request.agent_id` | string，必填 | 产品Agent身份，不代替PID定位 |
+| `request.session_id` | string或null，可省略 | 可选关联元数据，不提供同进程多Session的内核隔离 |
+| `request.root_pid` | integer i32，必填 | 后端可识别的根进程号 |
+| `request.process_start_time` | integer u64，必填 | `/proc/<pid>/stat`的原始starttime值，用于区分PID复用，不是时间戳 |
+| `request.policy_id` / `request.policy_revision` | string，必填 | 策略及不可变版本标识 |
+| `request.policy_dsl` | string，缺省为空 | 旧DSL载荷，与非空file_protection_policy二选一，不能同时发送 |
+| `request.policy_mode` | string，可省略 | `observe` / `enforce`；使用ActPlane结构化文件防护时必须显式enforce |
+| `request.file_protection_policy` | object，可省略 | 结构化文件策略，与§5使用相同schema；类型相同不表示PID/cgroup具有相同执行能力 |
+
+PID不使用registration_id、expected_generation或coverage_mode；cgroup请求不接受root_pid、process_start_time、agent_id或required_subscription_id。cgroup登记、策略及解绑字段分别见§4、§5、§7。
+
+### 1.3 capabilities 字段的作用域
+
+capabilities是服务返回的实际能力，不是调用方设置为true的开关，也不是Linux CAP_BPF/CAP_PERFMON。当前接口没有统一的 `pid` / `cgroup` 嵌套能力对象，也没有 `coverage_modes` 数组；PID保留health接口，cgroup使用独立能力查询。
+
+下列四项在cgroup能力响应中全部描述cgroup，不能把前两项理解为PID、后两项理解为cgroup：
+
+| cgroup字段 | 当前含义 | 普通联调版 |
+| --- | --- | --- |
+| `file_read_protection` | full模式的完整读保护准入 | false |
+| `ordinary_write_protection` | full模式的完整写保护准入 | false |
+| `file_syscall_read_protection` | 显式file_syscalls模式的普通文件读取 | 持有者模式下true |
+| `file_syscall_write_protection` | 显式file_syscalls模式的普通写入、追加及截断 | 持有者模式下true |
+
+PID的health也有 `file_read_protection` / `ordinary_write_protection`，但它们属于所选PID后端：前者表示精确文件读及映射保护，后者表示普通写保护；是否覆盖所有内容修改另看 `complete_content_protection`。PID没有两个file_syscall能力位，不能从cgroup能力推断PID也可用。同名字段只能在各自响应和后端语义内使用。
+
+只请求read就检查普通读能力，只请求ordinary_write就检查普通写能力；文件/目录删除分别检查 `exact_file_delete_protection` / `directory_tree_delete_protection`，通用对象、内核及恢复条件见§6。full读写尚未交付，不是另一套可选择的后端；不能仅合并为一个全局read/write=true而丢失目标或覆盖范围。
+
+### 1.4 部署配置与调用方参数
+
+| 层次 | 配置/字段 | 当前行为 |
+| --- | --- | --- |
+| 构建 | Cargo feature `cgroup-file-guard` | 包含cgroup执行组件；不自动加入现有ActPlane发布构建 |
+| 启动 | `AGENTSIGHT_CGROUP_CONFIG` | 启用Sight持有者，读取可信cgroup目录、实例归属和业务文件视图；只启动不生成保护规则 |
+| 控制地址 | `AGENTSIGHT_ENFORCER_SOCKET` | 指定UDS路径，PID/cgroup命令由同一服务分发 |
+| 调用方 | 登记请求 + 策略请求 | 取得registration_id，再指定保护哪些文件和禁止哪些操作 |
+| 普通读写范围 | `coverage_mode=file_syscalls` | 当前必须显式发送；省略为full，含读写的full请求拒绝，不自动降级 |
+| 文件类型及操作 | `kind`、`protections` | kind选择exact_file/directory_tree；read/ordinary_write/delete为true表示禁止对应操作 |
+
+SecCore可在自己的调用封装中默认填入file_syscalls，使业务调用者不必手动填写；这是调用方封装行为，不是当前服务端默认值。不能替已有full请求悄悄改成普通范围。
+
+两种执行链路代码支持在同一服务组合，不必由capabilities二选一。实际交付取决于构建和启动：本联调构建默认PID后端为Mock，cgroup由持有者执行；开启ActPlane构建才使用真实PID后端。不能将本次cgroup验证当作PID与cgroup同时真实防护的验收，也不能靠改变规则或cap值把Mock变为真实后端。
+
 ## 2. v2 传输与封装
 
 复用现有 `AF_UNIX / SOCK_STREAM` 和 NDJSON。一条请求/响应各占一行 JSON，以换行结束；普通调用每次新建连接，响应后关闭。新增 `command: "cgroup"`，其内部 `version: 2` 和操作与旧 PID 命令独立，外层保持协议 v5。旧客户端可以继续调用原命令；旧服务端遇到新命令会拒绝，不静默降级。
@@ -37,6 +106,8 @@ Socket须对可信客户端可见且有连接权限，控制卷不向业务容�
 普通连接只处理一条请求。发送后等待一条响应，再关闭；不要在同一连接连续发送多条控制请求。建议使用可配置的 5 秒总截止时间，限制接收帧大小；连接失败、超时、EOF 与 `result.Err` 分开处理。请求缺少字段、JSON 无法解析或帧超限时可能返回 `request_id` 为全零 UUID 的 `invalid_frame`，不能当作正常业务响应。
 
 ### 请求和返回封装
+
+下表限定cgroup请求；PID命令及参数位置见§1.1–§1.2，不发送cgroup的version/operation。
 
 | 字段路径 | JSON 类型 | 必填与约束 |
 | --- | --- | --- |
@@ -88,7 +159,7 @@ Socket须对可信客户端可见且有连接权限，控制卷不向业务容�
           "pinned_restart_recovery": false,
           "enforcer_restart_recovery": true,
           "audit_ready": true,
-          "gaps": ["restart_recovery_unavailable", "mapping_preflight_unavailable", "nonfreezing_admission_unavailable", "audit_query_bounded"]
+          "gaps": ["directory_tree_partially_supported", "restart_recovery_unavailable", "mapping_preflight_unavailable", "nonfreezing_admission_unavailable", "audit_query_bounded"]
         }
       }
     }
@@ -167,7 +238,7 @@ Pod/容器归属来自可信接入链路，不要求普通控制请求重复提�
 
 该命令用于首次应用和完整替换，包含全部目标和排除项，不是增量补丁。首次expected_generation=0，成功后generation=1；更新保持同policy_id、使用新binding_id及revision，携带最新代际，成功后加1。不同逻辑policy_id不能同时活动。新版本成功前旧版本保留；成功后旧版本为superseded，记录superseded_by_binding_id，迟到的旧detach只确认旧终态，不删除新版本。代际在登记内单调递增，不因更换Binding重置。
 
-提交前核验身份、文件视图和请求操作，完整准备后切换单个有效记录，失败保旧。当前支持全部目标仅delete=true；exact_file无排除项，directory_tree同挂载并支持精确名称及已有子树排除。已有内存映射不会执行删除，不要求映射预检。包含read/ordinary_write或不支持拓扑时整份拒绝，不丢弃不支持的位或返回部分成功。防护针对提交后经过LSM的新授权；提交前已授权的在途操作不会被撤回。
+提交前核验身份、文件视图和请求操作，完整准备后切换单个有效记录，失败保旧。支持显式file_syscalls普通读写，以及文件/同挂载目录仅删除；full含read/ordinary_write或不支持拓扑时整份拒绝，不丢弃不支持的位。exact_file无排除项，directory_tree支持精确名称及已有子树排除。防护针对提交后经过LSM的新授权；提交前已授权的在途操作不会被撤回。
 
 ```json
 {
@@ -201,7 +272,7 @@ Pod/容器归属来自可信接入链路，不要求普通控制请求重复提�
 | `policy_id` / `policy_revision` | string，必填，去空白后非空，≤256 字节，无控制字符；不比较版本大小。新cgroup请求不接受agent_id |
 | `file_view_generation` | 可选非零u64，填写时校验，省略由可信提供者取得，实际值在target中返回 |
 | `expected_generation` | integer，必填，u32：`0..=4294967295`；除相同成功请求的幂等重试外，必须匹配登记的最新代际 |
-| `coverage_mode` | 可选string，`full`（默认）或`file_syscalls`；未知值拒绝。缺省不降低原完整保证 |
+| `coverage_mode` | string，schema可省略但当前普通读写必须显式发送file_syscalls；省略为full，full含读写拒绝，未知值拒绝；不是PID/cgroup后端选择 |
 | `policy_mode` | string，必填，固定 `enforce` |
 | `file_protection_policy.version` | integer，必填，固定 1 |
 | `file_protection_policy.topology_mode` | string，必填，固定 `static_at_apply` |
@@ -282,8 +353,10 @@ coverage_ready 表示本次所需文件范围与执行入口已经核验，不�
 | `kernel_enforcement` / `include_descendants` | boolean | 内核拒绝是否联通，并自动涵盖已有与后续子 cgroup |
 | `exact_file_delete_protection` | boolean，缺省false | 受信精确文件的提交后删除授权可拒绝 |
 | `directory_tree_delete_protection` | boolean，缺省false | 同挂载目录删除、新目录项、精确名称及已有子树排除，不隐含目录读写/动态挂载 |
-| `file_read_protection` / `ordinary_write_protection` | boolean，缺省false | 完整读/写准入；当前均false，full请求包含对应位即拒绝 |
-| `file_syscall_read_protection` / `file_syscall_write_protection` | boolean，缺省false | 显式file_syscalls的普通读/写及截断保证，不代表已有映射或全部异步入口 |
+| `file_read_protection` | boolean，缺省false | cgroup full完整读准入，当前false；不是PID能力 |
+| `ordinary_write_protection` | boolean，缺省false | cgroup full完整写准入，当前false；不是PID能力 |
+| `file_syscall_read_protection` | boolean，缺省false | cgroup显式file_syscalls普通读取；含read时核验 |
+| `file_syscall_write_protection` | boolean，缺省false | cgroup显式file_syscalls普通写入/追加/截断；含ordinary_write时核验，不代表全部异步/映射 |
 | `directory_tree` | boolean | 是否支持完整目录树、新文件、排除项和视图校验 |
 | `pinned_restart_recovery` | boolean | 完整退出恢复保证；当前false，不能由局部pin或进程重启推导为true |
 | `enforcer_restart_recovery` | boolean，缺省false | Sight持有进程存活时，enforcer工作进程重启保留原执行核心与登记；不代表整个sidecar恢复 |
