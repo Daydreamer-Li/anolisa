@@ -1,6 +1,8 @@
 # SecCore ↔ AgentSight：cgroup 文件防护接口契约
 
 > 适用ANOLISA的`feature/sight/cgroup-file-guard`分支，代码基线`e867836c1`或更新版本，客户端须同步本文结构。外层protocol_version=5沿用既有enforcer协议，cgroup请求不再带子协议version；Linux层级由hierarchy区分，旧PID接口不变，非正式发布。
+>
+> ACS 无额外 cgroupfs 挂载的对接见 §4.1：该节是双方并行开发的目标契约，当前 Sight 服务端尚不支持。其余现有登记示例仍使用 `register_cgroup_target`。
 
 ## 1. 对接结论与职责
 
@@ -176,6 +178,7 @@ Socket须对可信客户端可见且有连接权限，控制卷不向业务容�
 | --- | --- | --- |
 | `get_capabilities` | 不发送 `params` | `capabilities`：能力对象，见 §2 |
 | `register_cgroup_target` | §4 的目标对象 | `registered`：完整、已核验的 CgroupTarget |
+| `register_observed_cgroup_target`（待实现） | §4.1 的六个必填字段 | `registered`：沿用 CgroupTarget 结构 |
 | `apply_cgroup_file_policy` | §5 的策略对象 | `binding`：提交后的 CgroupBindingStatus，见 §6 |
 | `get_binding` | `{"binding_id":"非零UUID"}` | `binding`：最新 CgroupBindingStatus，包括 detached 终态 |
 | `list_bindings` | 不发送 `params` | `bindings`：当前调用者的状态数组，包括尚未释放登记下的终态；无绑定返回 `[]` |
@@ -189,7 +192,7 @@ Socket须对可信客户端可见且有连接权限，控制卷不向业务容�
 
 ## 4. 注册容器根
 
-请求只携带内核、层级和完整对象 ID，`root_level` 可省略。Sight 从可信提供者取得真实目录/容器归属，读取实际层级并核验；同一有效对象重复登记返回原ID，Sight生成新登记ID，不接受自报裸ID代替真实对象。容器重建/内核重启需重新核验。
+本节描述现有 `register_cgroup_target`：请求携带内核、层级和完整对象 ID，`root_level` 可省略。Sight 从可信提供者取得真实目录/容器归属，读取实际层级并核验；同一有效对象重复登记返回原ID，Sight生成新登记ID，不接受自报裸ID代替真实对象。容器重建/内核重启需重新核验。
 
 ```json
 {
@@ -232,6 +235,52 @@ Pod/容器归属来自可信接入链路，不要求普通控制请求重复提�
   }}}
 }
 ```
+
+### 4.1 ACS 无额外 cgroupfs 挂载的目标登记
+
+**待实现，供 SecCore 和 Sight 并行开发。** 现版 `register_cgroup_target` 仍依赖可信提供者取得并核验真实 cgroup 目录。已验证的 ACS 默认 sidecar 视图只能看到自身 cgroup，不能用现版接口登记业务容器。新链路首版仅支持单一业务容器根，不要求新增 cgroupfs 挂载、共享 PID namespace 或传递 cgroup 目录 FD；不改变旧登记和 PID 接口。
+
+**SecCore 调用位置：**沿用 §2 的私有 enforcer Unix Socket（默认 `/run/agentsight/enforcer.sock`，由 `AGENTSIGHT_ENFORCER_SOCKET` 配置），外层 `protocol_version` 为 `5`，`command.command` 为 `cgroup`，不传 `command.params.version`。新操作名放在 `command.params.operation.command`，六个必填字段放在 `command.params.operation.params`。不新增 HTTP 路由；实际发送为一行 JSON 加换行。
+
+以下是待实现接口的完整请求，不是当前服务端可解码的示例：
+
+```text
+{
+  "protocol_version": 5,
+  "request_id": "00000000-0000-4000-8000-000000000001",
+  "command": {
+    "command": "cgroup",
+    "params": {
+      "operation": {
+        "command": "register_observed_cgroup_target",
+        "params": {
+          "kernel_boot_id": "00000000-0000-4000-8000-000000000020",
+          "hierarchy": "v1_memory",
+          "cgroup_id": "12345678901234567",
+          "root_level": 4,
+          "pod_uid": "00000000-0000-4000-8000-000000000030",
+          "container_id": "containerd://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }
+      }
+    }
+  }
+}
+```
+
+| 字段 | JSON 类型与取值 | SecCore 改动 |
+| --- | --- | --- |
+| `kernel_boot_id` | 非零 UUID 字符串，业务容器所在内核的启动 ID | 沿用 |
+| `hierarchy` | 字符串，`v1_memory` 或 `v2_unified`，与探针所用层级一致 | 沿用 |
+| `cgroup_id` | 业务容器根的非零 `u64`，用无前导零的十进制字符串；不传 JSON 数字或 Pod 父根 ID | 沿用 |
+| `root_level` | 整数 `1–4095`，业务容器根在该层级的实际深度；与 `cgroup_id` 由同一次探针观测取得，不用路径层数推算 | 探针补出，请求必填 |
+| `pod_uid` | 非零 UUID 字符串，来自 Kubernetes 的 Pod UID；不用 Pod 名称替代 | 已发现，补入请求 |
+| `container_id` | 完整容器实例 ID 字符串，保留运行时前缀（如 `containerd://`）；不传短 ID、容器名称或重启计数 | 已发现，补入请求 |
+
+**回包及策略：**沿用 §4 的成功封装，`result.Ok.response` 为 `cgroup`，`result.Ok.data.response` 为 `registered`，对象在 `result.Ok.data.data`。回显六个请求字段，另返回 Sight 分配的 `registration_id`、`include_descendants: true` 和非零 `file_view_generation`。后三项不由 SecCore 在登记请求中发送。同一仍有效实例重试返回原登记 ID，容器换代必须重新登记。SecCore 核对回包后，用该 `registration_id` 调 §5 的 `apply_cgroup_file_policy`，不重复传六字段；普通读写显式传 `coverage_mode: "file_syscalls"`。只有查询或提交回包确认实例、策略、模式和代际匹配，且 `state: "enforced"`、`coverage_ready: true`，才标记防护生效。
+
+**身份与换代：**SecCore 在探针观测前后复核具名 Pod 的 UID 和容器实例；观测不完整或发现换代时不发送。Sight 必须可信核验同内核、同层级的实际业务根及其存活状态，并在激活策略时保证不会绑定到已换代对象；不能仅凭这些字段或 Kubernetes 状态激活。无法可信确认返回 `target_identity_unavailable`，确认目标已换代返回 `target_stale`，不提交新策略。容器重建时，按 §7 用旧 `registration_id`、`binding_id`、`expected_generation` 精确解绑并释放旧登记，再重新观测、登记和下发。watch 断线或 SecCore 重启先重新查询具名 Pod 并核对已有绑定；提交超时先对账，不视为未提交。
+
+现版能力中的 `target_registration: true` 不代表支持新命令；若服务拒绝未知操作，应报告该链路不可用，不自动回退到旧登记或 PID 接口。无额外挂载仅改变目标登记，业务文件仍须能从可信文件视图解析；ACS 的 BPF LSM 必须实测触发文件防护回调，Socket 就绪或登记成功都不能替代验收。
 
 ## 5. 下发或更新文件策略
 
