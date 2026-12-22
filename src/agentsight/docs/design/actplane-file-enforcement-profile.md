@@ -174,6 +174,28 @@ with a bind alias, a submount, an exclusion and a held descriptor. The full
 object for `bpf_d_path` kernels and both aarch64 objects were rebuilt but not
 loaded on a live kernel.
 
+## PID process-tree isolation
+
+Select `ACTPLANE_PINNED_PROFILE=pid-tree-file-guard` for independent structured
+file policies on up to eight non-overlapping PID trees. Each tree has one active
+binding. Detaching tree A leaves tree B protected, and the same live root of A
+can bind a new policy using a fresh binding ID. A has no policy between detach
+and reapply; this is not an atomic replacement.
+
+The kernel keeps tree membership separate from the active policy. PID and
+kernel start time identify a process, and fork admission inherits its tree
+before the child runs. The runtime publishes the active domain only after
+staging succeeds and withdraws it before cleanup. An inode used by the
+exact-file read/write fast path has one owner; a second binding targeting the
+same inode is rejected rather than overwriting its protection.
+
+The opt-in profile requires BPF LSM and kernel BTF. It accepts only structured
+file policies; use the existing profiles for the policy DSL and credential
+rules. Existing default profile selection is unchanged. The PID-tree profile
+uses a distinct pin layout; stop the owner before changing profiles and
+reapply desired policies after startup. A profile change does not preserve
+coverage during daemon restart.
+
 ## Build Contract
 
 `make build-enforcer` invokes `scripts/build-enforcer.sh`. The script:
