@@ -3,10 +3,18 @@
 #[cfg(feature = "actplane")]
 mod actplane;
 mod backend;
+#[cfg(feature = "cgroup-file-guard")]
+pub mod cgroup_file_guard;
+pub mod cgroup_object_channel;
+#[cfg(feature = "cgroup-file-guard")]
+pub mod cgroup_runtime;
 mod event_hub;
 #[cfg(feature = "mock-backend")]
 mod mock;
 mod service;
+pub mod session_control;
+#[cfg(feature = "cgroup-session-guard")]
+pub mod session_guard;
 
 #[cfg(feature = "actplane")]
 pub use actplane::{ActPlaneBackend, compile_credential_exfiltration_policy};

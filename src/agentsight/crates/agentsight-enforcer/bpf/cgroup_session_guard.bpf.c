@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-2.0
+// 独立候选模块使未启用会话的容器与旧 pinned ABI 保持原样。
+#include "session_guard.h"
+static __always_inline int session_file(struct file *file, __u32 operation)
+{
+    struct dentry *entry = BPF_CORE_READ(file, f_path.dentry);
+    struct inode *inode = entry ? BPF_CORE_READ(entry, d_inode) : NULL;
+    __u16 mode = inode ? BPF_CORE_READ(inode, i_mode) : 0;
+    if ((mode & 0170000) != 0100000) return 0;
+    return session_check(entry, operation, false);
+}
+SEC("lsm/file_open")
+int BPF_PROG(session_open, struct file *file, int ret)
+{
+    if (ret) return ret;
+    unsigned int flags = BPF_CORE_READ(file, f_flags);
+    if (flags & 010000000) return 0;
+    __u32 operation = (flags & 3) == 0 ? 1 : (flags & 3) == 1 ? 2 : 3;
+    if (flags & 01000) operation |= 2;
+    return session_file(file, operation);
+}
+SEC("lsm/file_permission")
+int BPF_PROG(session_permission, struct file *file, int mask, int ret)
+{
+    return ret ? ret : session_file(file, ((mask & 4) ? 1 : 0) | ((mask & 2) ? 2 : 0));
+}
+SEC("lsm/path_unlink")
+int BPF_PROG(session_unlink, const struct path *dir, struct dentry *entry, int ret)
+{
+    return ret ? ret : session_check(entry, 4, false);
+}
+SEC("lsm/path_rmdir")
+int BPF_PROG(session_rmdir, const struct path *dir, struct dentry *entry, int ret)
+{
+    return ret ? ret : session_check(entry, 4, true);
+}
+SEC("lsm/path_truncate")
+int BPF_PROG(session_truncate, const struct path *path, int ret)
+{
+    return ret ? ret : session_check(BPF_CORE_READ(path, dentry), 2, false);
+}
+SEC("lsm/inode_setattr")
+int BPF_PROG(session_setattr, struct dentry *entry, struct iattr *attr, int ret)
+{
+    if (ret) return ret;
+    return (BPF_CORE_READ(attr, ia_valid) & 8) ? session_check(entry, 2, false) : 0;
+}
+SEC("lsm/inode_create")
+int BPF_PROG(session_create, struct inode *dir, struct dentry *entry, umode_t mode, int ret)
+{
+    return ret ? ret : session_check(entry, 2, false);
+}
+SEC("lsm/inode_mkdir")
+int BPF_PROG(session_mkdir, struct inode *dir, struct dentry *entry, umode_t mode, int ret)
+{
+    return ret ? ret : session_check(entry, 2, false);
+}
+SEC("lsm/path_rename")
+int BPF_PROG(session_rename, const struct path *old_dir, struct dentry *old_entry,
+    const struct path *new_dir, struct dentry *new_entry,
+#ifdef RENAME_HAS_FLAGS
+    unsigned int flags,
+#endif
+    int ret)
+{
+    if (ret) return ret;
+    struct inode *inode = BPF_CORE_READ(old_entry, d_inode);
+    bool directory = inode && (BPF_CORE_READ(inode, i_mode) & 0170000) == 0040000;
+    int denied = session_check(old_entry, 4, directory);
+    if (denied) return denied;
+    denied = session_check(new_entry, 2 | 4, directory);
+    if (denied) return denied;
+    return session_check(BPF_CORE_READ(new_dir, dentry), 2, false);
+}
+SEC("lsm/path_link")
+int BPF_PROG(session_link, struct dentry *old_entry, const struct path *new_dir, struct dentry *new_entry, int ret)
+{
+    if (ret) return ret;
+    int denied = session_check(old_entry, 1 | 4, true);
+    return denied ? denied : session_check(BPF_CORE_READ(new_dir, dentry), 2, false);
+}
+SEC("lsm/path_symlink")
+int BPF_PROG(session_symlink, const struct path *dir, struct dentry *entry, const char *name, int ret)
+{
+    if (ret) return ret;
+    // 未实现符号链接拓扑，不允许在受管目录内引入绕过解析的链接。
+    return session_check(BPF_CORE_READ(dir, dentry), 7, true);
+}
+SEC("lsm/mmap_file")
+int BPF_PROG(session_mmap, struct file *file, unsigned long reqprot, unsigned long prot, unsigned long flags, int ret)
+{
+    if (ret || !file) return ret;
+    // 阻止新映射不足以撤销已建立映射，不据此广告 full 能力。
+    return session_file(file, ((prot & 7) ? 1 : 0) | (((prot & 2) && (flags & 1)) ? 2 : 0));
+}
+SEC("lsm/file_ioctl")
+int BPF_PROG(session_ioctl, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+    if (ret) return ret;
+    // 修改分配代际会破坏真实目录身份键；不能允许受管目录用 SETVERSION 解除范围。
+    if (cmd == 0x40087602U || cmd == 0x40047602U)
+        return session_check(BPF_CORE_READ(file, f_path.dentry), 7, true);
+    return 0;
+}
+SEC("raw_tp/sched_process_fork")
+int session_fork(struct bpf_raw_tracepoint_args *ctx)
+{
+    struct task_struct *parent = (void *)ctx->args[0], *child = (void *)ctx->args[1];
+    if (!parent || !child) return 0;
+    // Runtime 自有线程需要按任务重新打标，不能永久继承线程池创建者。
+    if (BPF_CORE_READ(parent, tgid) == BPF_CORE_READ(child, tgid)) return 0;
+    __u32 domain = session_domain(parent);
+    if (!domain) return 0;
+    struct session_tag tag = task_session(parent, domain);
+    tag.source = 2;
+    struct task_key key = session_task_key(child);
+    if (bpf_map_update_elem(&inherited_sessions, &key, &tag, BPF_NOEXIST)) session_error();
+    return 0;
+}
+SEC("lsm/bprm_check_security")
+int BPF_PROG(session_exec_prepare, struct linux_binprm *bprm, int ret)
+{
+    if (ret) return ret;
+    struct task_struct *task = (void *)bpf_get_current_task();
+    __u64 pointer = (__u64)task;
+    // 每次尝试先清除旧的失败 exec 快照，不能将上一次会话带入后续成功 exec。
+    bpf_map_delete_elem(&pending_exec, &pointer);
+    __u32 domain = session_domain(task);
+    if (!domain) return 0;
+    struct session_tag tag = task_session(task, domain);
+    if (!tag.valid) return 0;
+    tag.source = 2;
+    if (bpf_map_update_elem(&pending_exec, &pointer, &tag, BPF_ANY)) { session_error(); return -EPERM; }
+    return 0;
+}
+SEC("raw_tp/sched_process_exec")
+int session_exec(struct bpf_raw_tracepoint_args *ctx)
+{
+    struct task_struct *task = (void *)ctx->args[0];
+    if (!task) return 0;
+    __u64 pointer = (__u64)task;
+    struct session_tag *pending = bpf_map_lookup_elem(&pending_exec, &pointer);
+    if (pending) {
+        struct session_tag tag = *pending;
+        struct task_key key = session_task_key(task);
+        // 非主线程 exec 会重建组身份，在真正切换后使用新的启动身份键。
+        if (bpf_map_update_elem(&inherited_sessions, &key, &tag, BPF_ANY)) session_error();
+        bpf_map_delete_elem(&pending_exec, &pointer);
+    }
+    return 0;
+}
+SEC("raw_tp/sched_process_exit")
+int session_exit(struct bpf_raw_tracepoint_args *ctx)
+{
+    struct task_struct *task = (void *)ctx->args[0];
+    if (!task) return 0;
+    struct task_key key = session_task_key(task);
+    bpf_map_delete_elem(&inherited_sessions, &key);
+    __u64 pointer = (__u64)task;
+    bpf_map_delete_elem(&pending_exec, &pointer);
+    struct task_struct *leader = BPF_CORE_READ(task, group_leader);
+    // 最后一个线程退出才结束实例；主线程提前退出不能让其他线程丢失授权。
+    int live = BPF_CORE_READ(task, signal, live.counter);
+    if (leader && live == 0) {
+        struct instance_key instance_key = { .tgid = BPF_CORE_READ(task, tgid), .start = BPF_CORE_READ(leader, start_boottime) };
+        struct instance_value *instance = bpf_map_lookup_elem(&runtime_instances, &instance_key);
+        if (instance) { __u32 id = instance->instance; bpf_map_delete_elem(&observed_instances, &id); }
+    }
+    return 0;
+}
+// exec 不用数字 PID 重建身份，task 生命周期键保留 fork 时的原始授权。
+char LICENSE[] SEC("license") = "GPL";

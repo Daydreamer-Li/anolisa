@@ -1,0 +1,521 @@
+//! 候选会话内核后端：可信实例对象库、专属载体、固定期限与 fork 继承。
+
+use crate::cgroup_file_guard::{FileObjectIdentity, RegisteredFileView, inspect_file_objects};
+use crate::session_control::{SessionKernel, failure};
+use agentsight_enforcement_protocol::*;
+use libbpf_rs::{Link, MapFlags, MapHandle, ObjectBuilder};
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::fd::{AsFd, BorrowedFd};
+use uuid::Uuid;
+
+mod audit;
+mod bootstrap;
+mod identity;
+mod proof;
+mod registration;
+use audit::SessionAuditCollector;
+pub use identity::inspect_instance;
+pub use proof::SessionInstanceProof;
+
+struct Target {
+    target: CgroupTarget,
+    view: RegisteredFileView,
+}
+struct Instance {
+    status: SessionInstanceStatus,
+    proof: SessionInstanceProof,
+    number: u32,
+    carrier: MapHandle,
+    // 身份键中的真实对象必须保留；关闭控制连接不能释放保护对象。
+    held: Vec<File>,
+    delegated: bool,
+}
+
+/// 与原 cgroup 程序分离，默认 feature 不创建该执行面或改变旧 pinned ABI。
+pub struct NativeSessionKernel {
+    maps: HashMap<String, MapHandle>,
+    _links: Vec<Link>,
+    targets: HashMap<Uuid, Target>,
+    proofs: HashMap<Uuid, SessionInstanceProof>,
+    instances: HashMap<Uuid, Instance>,
+    roots: Vec<(CgroupId, CgroupHierarchy)>,
+    retained_rules: usize,
+    retained_files: usize,
+    reserved_instances: u32,
+    // 准备失败的对象仍可能已进入范围 Map，保留引用并计入预算，不复用身份。
+    staged_files: Vec<File>,
+    audit: SessionAuditCollector,
+    bootstrap: Option<crate::cgroup_object_channel::CgroupObjectChannel>,
+}
+impl NativeSessionKernel {
+    /// 只加载候选模块；全部必要文件/任务 hooks 成功后返回。
+    pub fn load(proofs: Vec<SessionInstanceProof>) -> Result<Self, RemoteError> {
+        if std::env::consts::ARCH != "x86_64" {
+            return Err(failure(
+                "unsupported_environment",
+                "candidate carrier memory ordering is verified only on x86_64",
+            ));
+        }
+        if proofs.len() > MAX_SESSION_INSTANCES {
+            return Err(failure("capacity_exceeded", "session instance proofs"));
+        }
+        let active = std::fs::read_to_string("/sys/kernel/security/lsm").map_err(kernel_error)?;
+        if !active.trim().split(',').any(|value| value == "bpf") {
+            return Err(failure("unsupported_environment", "BPF-LSM inactive"));
+        }
+        let mut source: HashMap<Uuid, SessionInstanceProof> = HashMap::new();
+        for proof in proofs {
+            proof.validate()?;
+            let mut incoming = proof.managed_directories.clone();
+            incoming.sort();
+            for old in source
+                .values()
+                .filter(|old| old.cgroup_id == proof.cgroup_id && old.hierarchy == proof.hierarchy)
+            {
+                let mut previous = old.managed_directories.clone();
+                previous.sort();
+                if incoming != previous {
+                    return Err(failure(
+                        "scope_overlap",
+                        "inconsistent managed directories of the same root",
+                    ));
+                }
+            }
+            if source.insert(proof.instance_key, proof).is_some() {
+                return Err(failure(
+                    "registration_conflict",
+                    "duplicate session instance key",
+                ));
+            }
+        }
+        let mut object = ObjectBuilder::default()
+            .open_memory(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/cgroup_session_guard.bpf.o"
+            )))
+            .map_err(kernel_error)?
+            .load()
+            .map_err(kernel_error)?;
+        let mut maps = HashMap::new();
+        for (name, key, value) in [
+            ("carriers", 4, 4),
+            ("session_roots", 4, 16),
+            ("runtime_instances", 16, 24),
+            ("observed_instances", 4, 8),
+            ("inherited_sessions", 16, 48),
+            ("pending_exec", 8, 48),
+            ("session_active", 40, 24),
+            ("private_scopes", 24, 4),
+            ("session_grants", 64, 4),
+            ("session_errors", 4, 8),
+            ("session_events", 0, 0),
+        ] {
+            let map = object
+                .map(name)
+                .ok_or_else(|| failure("unsupported_environment", format!("missing {name}")))?;
+            if map.key_size() != key || map.value_size() != value {
+                return Err(failure(
+                    "unsupported_environment",
+                    format!("session map ABI mismatch: {name}"),
+                ));
+            }
+            maps.insert(
+                name.to_owned(),
+                MapHandle::try_clone(map).map_err(kernel_error)?,
+            );
+        }
+        let audit = SessionAuditCollector::new(
+            maps.get("session_events")
+                .ok_or_else(|| failure("internal_error", "audit map missing"))?,
+        )?;
+        let mut links = Vec::new();
+        for name in [
+            "session_open",
+            "session_permission",
+            "session_unlink",
+            "session_rmdir",
+            "session_truncate",
+            "session_setattr",
+            "session_create",
+            "session_mkdir",
+            "session_rename",
+            "session_link",
+            "session_symlink",
+            "session_mmap",
+            "session_ioctl",
+            "session_exec_prepare",
+        ] {
+            links.push(
+                object
+                    .prog_mut(name)
+                    .ok_or_else(|| failure("internal_error", "session hook missing"))?
+                    .attach_lsm()
+                    .map_err(kernel_error)?,
+            );
+        }
+        for (name, event) in [
+            ("session_fork", "sched_process_fork"),
+            ("session_exit", "sched_process_exit"),
+            ("session_exec", "sched_process_exec"),
+        ] {
+            links.push(
+                object
+                    .prog_mut(name)
+                    .ok_or_else(|| failure("internal_error", "session task hook missing"))?
+                    .attach_raw_tracepoint(event)
+                    .map_err(kernel_error)?,
+            );
+        }
+        drop(object);
+        Ok(Self {
+            maps,
+            _links: links,
+            targets: HashMap::new(),
+            proofs: source,
+            instances: HashMap::new(),
+            roots: Vec::new(),
+            retained_rules: 0,
+            retained_files: 0,
+            reserved_instances: 0,
+            staged_files: Vec::new(),
+            audit,
+            bootstrap: None,
+        })
+    }
+    /// 受信启动器补充实例证明，不能替换已配置对象或改变同一根的受管范围。
+    pub fn configure_instance(&mut self, proof: SessionInstanceProof) -> Result<(), RemoteError> {
+        proof.validate()?;
+        if let Some(old) = self.proofs.get(&proof.instance_key) {
+            return if old == &proof {
+                Ok(())
+            } else {
+                Err(failure(
+                    "registration_conflict",
+                    "trusted session proof changed",
+                ))
+            };
+        }
+        if self.proofs.len() >= MAX_SESSION_INSTANCES {
+            return Err(failure("capacity_exceeded", "session instance proofs"));
+        }
+        let mut incoming = proof.managed_directories.clone();
+        incoming.sort();
+        for old in self
+            .proofs
+            .values()
+            .filter(|old| old.cgroup_id == proof.cgroup_id && old.hierarchy == proof.hierarchy)
+        {
+            let mut previous = old.managed_directories.clone();
+            previous.sort();
+            if incoming != previous {
+                return Err(failure(
+                    "scope_overlap",
+                    "all instances of a root must share fixed managed directories",
+                ));
+            }
+        }
+        self.proofs.insert(proof.instance_key, proof);
+        Ok(())
+    }
+    fn map(&self, name: &str) -> Result<&MapHandle, RemoteError> {
+        self.maps
+            .get(name)
+            .ok_or_else(|| failure("internal_error", format!("missing session map {name}")))
+    }
+    /// 可信启动器借用已登记实例的专属载体，不暴露其他 Map 或 FD 数字控制操作。
+    pub fn carrier_fd(&self, instance_id: Uuid) -> Result<BorrowedFd<'_>, RemoteError> {
+        Ok(self
+            .instances
+            .get(&instance_id)
+            .ok_or_else(|| failure("not_found", "unknown session instance"))?
+            .carrier
+            .as_fd())
+    }
+    /// 交接时核对 Map ID；只由可信启动器在接收端验证成功后调用。
+    pub fn confirm_delegation(
+        &mut self,
+        instance_id: Uuid,
+        map_id: u32,
+    ) -> Result<(), RemoteError> {
+        let instance = self
+            .instances
+            .get_mut(&instance_id)
+            .ok_or_else(|| failure("not_found", "unknown session instance"))?;
+        if instance.carrier.info().map_err(kernel_error)?.info.id != map_id {
+            return Err(failure(
+                "registration_conflict",
+                "delegated carrier object mismatch",
+            ));
+        }
+        instance.delegated = true;
+        Ok(())
+    }
+    /// 向受信对象通道发送载体附件；普通控制 STREAM 不附带 FD。
+    pub fn delegate(
+        &self,
+        instance_id: Uuid,
+        channel: &crate::cgroup_object_channel::CgroupObjectChannel,
+    ) -> Result<(), RemoteError> {
+        let instance = self
+            .instances
+            .get(&instance_id)
+            .ok_or_else(|| failure("not_found", "unknown session instance"))?;
+        let data = serde_json::to_vec(&(
+            SESSION_CARRIER_ABI,
+            SESSION_CARRIER_ROWS,
+            SESSION_CARRIER_STRIDE,
+            &instance.status,
+        ))
+        .map_err(kernel_error)?;
+        channel
+            .send_packet(&data, &[instance.carrier.as_fd()])
+            .map_err(kernel_error)
+    }
+    /// 有界真实拒绝事件；未包含所有允许操作或永久存档。
+    pub fn audit_events(&self) -> Result<Vec<SessionKernelAudit>, RemoteError> {
+        self.audit.take()
+    }
+    /// 身份/继承/审计容量失败计数，非零时不能声称完整执行链路健康。
+    pub fn error_count(&self) -> Result<u64, RemoteError> {
+        let data = self
+            .map("session_errors")?
+            .lookup(&0_u32.to_ne_bytes(), MapFlags::ANY)
+            .map_err(kernel_error)?
+            .ok_or_else(|| failure("internal_error", "session error counter absent"))?;
+        word64(&data)
+    }
+    fn key(&self, request: &SessionPolicyRequest) -> Result<Vec<u8>, RemoteError> {
+        let instance = self
+            .instances
+            .get(&request.instance_id)
+            .ok_or_else(|| failure("not_found", "unknown session instance"))?;
+        let mut key = request.identity.digest().map_err(kernel_error)?.to_vec();
+        key.extend(instance.number.to_ne_bytes());
+        key.extend(0_u32.to_ne_bytes());
+        Ok(key)
+    }
+}
+impl SessionKernel for NativeSessionKernel {
+    fn take_audit(&mut self) -> Result<Vec<SessionAuditEvent>, RemoteError> {
+        let mut events = Vec::new();
+        for raw in self.audit.take()? {
+            let instance = self
+                .instances
+                .values()
+                .find(|instance| instance.number == raw.instance);
+            events.push(SessionAuditEvent {
+                sequence: 0,
+                instance_id: instance.map(|value| value.status.instance_id),
+                authorization_id: None,
+                identity: None,
+                identity_digest: raw.identity_digest,
+                security_version: raw.security_version,
+                timestamp_ns: raw.timestamp_ns.to_string(),
+                kernel_pid: (raw.pid_tgid >> 32) as u32,
+                kernel_tid: raw.pid_tgid as u32,
+                operation: raw.operation,
+                reason: raw.reason,
+                source: raw.source,
+            });
+        }
+        Ok(events)
+    }
+    fn audit_error_count(&self) -> Result<u64, RemoteError> {
+        self.error_count()
+    }
+    fn provide_target(&mut self, target: CgroupTarget, view: File) -> Result<(), RemoteError> {
+        if let Some(existing) = self.targets.get(&target.registration_id) {
+            if existing.target != target {
+                return Err(failure(
+                    "registration_conflict",
+                    "session parent target changed",
+                ));
+            }
+            return Ok(());
+        }
+        if self.targets.len() >= 8 {
+            return Err(failure("capacity_exceeded", "session parent target limit"));
+        }
+        let directory =
+            RegisteredFileView::new(view, target.file_view_generation).map_err(kernel_error)?;
+        self.targets.insert(
+            target.registration_id,
+            Target {
+                target,
+                view: directory,
+            },
+        );
+        Ok(())
+    }
+    fn capabilities(&self) -> SessionCapabilities {
+        SessionCapabilities {
+            carrier_abi: SESSION_CARRIER_ABI,
+            file_syscalls: true,
+            shell_inheritance: true,
+            gaps: vec![
+                "candidate_abi_not_product_integration".into(),
+                "whole_sidecar_recovery_unavailable".into(),
+                "existing_memory_mappings_outside_scope".into(),
+                "asynchronous_io_outside_scope".into(),
+            ],
+        }
+    }
+    fn register(
+        &mut self,
+        registration_id: Uuid,
+        key: Uuid,
+    ) -> Result<SessionInstanceStatus, RemoteError> {
+        self.register_instance(registration_id, key)
+    }
+    fn instance_ready(&self, id: Uuid) -> bool {
+        if self.error_count() != Ok(0) {
+            return false;
+        }
+        let Some(instance) = self.instances.get(&id) else {
+            return false;
+        };
+        if !instance.delegated {
+            return false;
+        }
+        self.map("observed_instances")
+            .and_then(|map| {
+                map.lookup(&instance.number.to_ne_bytes(), MapFlags::ANY)
+                    .map_err(kernel_error)
+            })
+            .ok()
+            .flatten()
+            .and_then(|bytes| word64(&bytes).ok())
+            == Some(instance.proof.start_boottime_ns)
+    }
+    fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError> {
+        let key = self.key(request)?;
+        let mut value = request.security_version.to_ne_bytes().to_vec();
+        value.extend(0_u64.to_ne_bytes());
+        value.extend([0; 8]);
+        self.map("session_active")?
+            .update(&key, &value, MapFlags::ANY)
+            .map_err(kernel_error)
+    }
+    fn install(
+        &mut self,
+        request: &SessionPolicyRequest,
+        deadline: u64,
+    ) -> Result<(), RemoteError> {
+        let instance = self
+            .instances
+            .get(&request.instance_id)
+            .ok_or_else(|| failure("not_found", "unknown instance"))?;
+        let target = self
+            .targets
+            .get(&instance.status.registration_id)
+            .ok_or_else(|| failure("not_found", "unknown parent"))?;
+        let mut files = Vec::new();
+        for grant in &request.grants {
+            if !instance
+                .proof
+                .managed_directories
+                .iter()
+                .any(|root| std::path::Path::new(&grant.path).starts_with(root))
+            {
+                return Err(failure(
+                    "unsupported_policy",
+                    "grant outside declared managed directories",
+                ));
+            }
+            files.push(
+                target
+                    .view
+                    .session_directory(&grant.path)
+                    .map_err(kernel_error)?,
+            );
+        }
+        if self.retained_rules + files.len() > 4096 || self.retained_files + files.len() > 4096 {
+            return Err(failure(
+                "capacity_exceeded",
+                "retained session rules or objects",
+            ));
+        }
+        let identities =
+            inspect_file_objects(&files.iter().collect::<Vec<_>>()).map_err(kernel_error)?;
+        let auth = self.key(request)?;
+        for (identity, grant) in identities.into_iter().zip(&request.grants) {
+            let mut key = auth.clone();
+            key.extend(request.security_version.to_ne_bytes());
+            key.extend(object_key(identity));
+            self.map("session_grants")?
+                .update(&key, &grant.permissions.to_ne_bytes(), MapFlags::ANY)
+                .map_err(kernel_error)?;
+            self.retained_rules += 1;
+        }
+        let instance = self
+            .instances
+            .get_mut(&request.instance_id)
+            .ok_or_else(|| failure("not_found", "unknown instance"))?;
+        self.retained_files += files.len();
+        instance.held.extend(files);
+        let mut value = request.security_version.to_ne_bytes().to_vec();
+        value.extend(deadline.to_ne_bytes());
+        value.extend(1_u32.to_ne_bytes());
+        value.extend(0_u32.to_ne_bytes());
+        self.map("session_active")?
+            .update(&auth, &value, MapFlags::ANY)
+            .map_err(kernel_error)
+    }
+    fn monotonic_ns(&self) -> Result<u64, RemoteError> {
+        clock(libc::CLOCK_BOOTTIME)
+    }
+    fn deadline_ns(&self, until: u64) -> Result<u64, RemoteError> {
+        let before = clock(libc::CLOCK_BOOTTIME)?;
+        let wall = clock(libc::CLOCK_REALTIME)?;
+        let after = clock(libc::CLOCK_BOOTTIME)?;
+        let until = until
+            .checked_mul(1_000_000)
+            .ok_or_else(|| failure("invalid_request", "deadline overflow"))?;
+        if after.saturating_sub(before) > 50_000_000 || until <= wall {
+            return Err(failure(
+                "invalid_request",
+                "expired authorization or unstable clock sample",
+            ));
+        }
+        before
+            .checked_add(
+                until
+                    .checked_sub(wall)
+                    .ok_or_else(|| failure("invalid_request", "deadline overflow"))?,
+            )
+            .ok_or_else(|| failure("invalid_request", "deadline overflow"))
+    }
+}
+fn object_key(identity: FileObjectIdentity) -> Vec<u8> {
+    let mut data = identity.inode.to_ne_bytes().to_vec();
+    data.extend(identity.device.to_ne_bytes());
+    data.extend(identity.allocation_generation.to_ne_bytes());
+    data
+}
+fn word64(data: &[u8]) -> Result<u64, RemoteError> {
+    Ok(u64::from_ne_bytes(data.try_into().map_err(|_| {
+        failure("internal_error", "session map value ABI mismatch")
+    })?))
+}
+fn clock(kind: libc::clockid_t) -> Result<u64, RemoteError> {
+    let mut value = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: 完整 timespec 输出和固定合法时钟，失败不使用输出。
+    if unsafe { libc::clock_gettime(kind, &mut value) } != 0 {
+        return Err(kernel_error(std::io::Error::last_os_error()));
+    }
+    let seconds = u64::try_from(value.tv_sec).map_err(kernel_error)?;
+    let nanos = u64::try_from(value.tv_nsec).map_err(kernel_error)?;
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|value| value.checked_add(nanos))
+        .ok_or_else(|| failure("internal_error", "clock overflow"))
+}
+fn kernel_error(error: impl std::fmt::Display) -> RemoteError {
+    failure("unsupported_environment", error.to_string())
+}
+
+pub use audit::SessionKernelAudit;

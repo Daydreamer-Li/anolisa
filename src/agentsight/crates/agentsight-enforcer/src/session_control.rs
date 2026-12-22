@@ -1,0 +1,451 @@
+//! 单会话 CAS、失效状态和执行端期限；真实内核与测试替身共享同一状态机。
+
+use agentsight_enforcement_protocol::*;
+use std::collections::HashMap;
+use uuid::Uuid;
+
+mod audit;
+
+/// 内核后端必须先使旧授权失效，且在新规则完全提交后才能确认成功。
+pub trait SessionKernel: Send {
+    /// 从已登记容器提供正确文件视图，不接受普通请求指定宿主路径。
+    fn provide_target(
+        &mut self,
+        _target: CgroupTarget,
+        _view: std::fs::File,
+    ) -> Result<(), RemoteError> {
+        Err(failure(
+            "unsupported_environment",
+            "trusted session target provider unavailable",
+        ))
+    }
+    /// 每次最多取一批真实拒绝事件，不以空实现宣称完整审计。
+    fn take_audit(&mut self) -> Result<Vec<SessionAuditEvent>, RemoteError> {
+        Ok(Vec::new())
+    }
+    /// 内核身份、继承和审计错误计数。
+    fn audit_error_count(&self) -> Result<u64, RemoteError> {
+        Ok(0)
+    }
+    /// 当前候选执行能力，不代表 AW 已接入。
+    fn capabilities(&self) -> SessionCapabilities;
+    /// 由可信对象库解析实例，不能从普通请求取得裸 PID。
+    fn register(
+        &mut self,
+        registration_id: Uuid,
+        key: Uuid,
+    ) -> Result<SessionInstanceStatus, RemoteError>;
+    /// 核验实际实例、载体交付和内核状态。
+    fn instance_ready(&self, instance_id: Uuid) -> bool;
+    /// 保留失效记录，使该身份不能退回宽松基线。
+    fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError>;
+    /// 准备对象/规则并提交固定期限；失败后该会话必须保持失效。
+    fn install(
+        &mut self,
+        request: &SessionPolicyRequest,
+        deadline_ns: u64,
+    ) -> Result<(), RemoteError>;
+    /// 当前单调时间，必须与 BPF ktime 采用同一时钟。
+    fn monotonic_ns(&self) -> Result<u64, RemoteError>;
+    /// 有界核验时钟关系，绝对期限不能因重试延长。
+    fn deadline_ns(&self, valid_until_ms: u64) -> Result<u64, RemoteError>;
+}
+
+struct Record {
+    status: SessionPolicyStatus,
+    deadline: u64,
+    bytes: usize,
+}
+
+/// 有界授权记录，worker 仅代理请求，记录由 Sight 持有者保存。
+pub struct SessionController<K> {
+    kernel: K,
+    instances: HashMap<Uuid, SessionInstanceStatus>,
+    records: HashMap<Uuid, Record>,
+    metadata_bytes: usize,
+    audit: audit::AuditState,
+}
+impl<K: SessionKernel> SessionController<K> {
+    /// 不创建授权，不以接口存在代替真实核验。
+    pub fn new(kernel: K) -> Self {
+        Self {
+            kernel,
+            instances: HashMap::new(),
+            records: HashMap::new(),
+            metadata_bytes: 0,
+            audit: audit::AuditState::default(),
+        }
+    }
+    /// 可信启动器的内部交付入口；普通 UDS 请求不能取得该可变后端。
+    pub fn kernel_mut(&mut self) -> &mut K {
+        &mut self.kernel
+    }
+    /// 后端的只读观测入口。
+    pub fn kernel(&self) -> &K {
+        &self.kernel
+    }
+    /// 容器仍有活跃/失败待处置会话时，不允许撤销其保护范围。
+    pub fn depends_on(&self, registration_id: Uuid) -> bool {
+        self.instances
+            .values()
+            .filter(|instance| instance.registration_id == registration_id)
+            .any(|instance| {
+                self.records.values().any(|record| {
+                    record.status.request.instance_id == instance.instance_id
+                        && !matches!(
+                            record.status.state,
+                            SessionPolicyState::Revoked | SessionPolicyState::Expired
+                        )
+                })
+            })
+    }
+    /// 执行候选操作；无副作用错误与提交未知错误分别返回。
+    pub fn dispatch(
+        &mut self,
+        operation: SessionOperation,
+    ) -> Result<SessionResponse, RemoteError> {
+        operation
+            .validate()
+            .map_err(|error| failure("invalid_request", error.to_string()))?;
+        self.refresh_audit();
+        match operation {
+            SessionOperation::GetAudit {
+                after_sequence,
+                limit,
+            } => self
+                .audit
+                .page(after_sequence, limit)
+                .map(SessionResponse::Audit),
+            SessionOperation::GetCapabilities => {
+                Ok(SessionResponse::Capabilities(self.kernel.capabilities()))
+            }
+            SessionOperation::RegisterInstance {
+                registration_id,
+                instance_key,
+            } => {
+                let existing = self
+                    .instances
+                    .values()
+                    .find(|value| value.instance_key == instance_key)
+                    .cloned();
+                if let Some(mut value) = existing {
+                    if value.registration_id != registration_id {
+                        return Err(failure(
+                            "registration_conflict",
+                            "instance belongs to another root",
+                        ));
+                    }
+                    value.coverage_ready = self.kernel.instance_ready(value.instance_id);
+                    return Ok(SessionResponse::Instance(value));
+                }
+                if self.instances.len() >= MAX_SESSION_INSTANCES {
+                    return Err(failure(
+                        "capacity_exceeded",
+                        "retained session instance limit",
+                    ));
+                }
+                let value = self.kernel.register(registration_id, instance_key)?;
+                self.instances.insert(value.instance_id, value.clone());
+                Ok(SessionResponse::Instance(value))
+            }
+            SessionOperation::Apply(request) => self.apply(request).map(SessionResponse::Policy),
+            SessionOperation::Get { authorization_id } => {
+                self.status(authorization_id).map(SessionResponse::Policy)
+            }
+            SessionOperation::List { instance_id } => {
+                if !self.instances.contains_key(&instance_id) {
+                    return Err(failure("not_found", "unknown instance"));
+                }
+                let ids: Vec<_> = self
+                    .records
+                    .iter()
+                    .filter(|(_, value)| value.status.request.instance_id == instance_id)
+                    .map(|(id, _)| *id)
+                    .collect();
+                let mut statuses = Vec::with_capacity(ids.len());
+                for id in ids {
+                    statuses.push(self.status(id)?);
+                }
+                Ok(SessionResponse::Policies(statuses))
+            }
+            SessionOperation::Revoke {
+                instance_id,
+                authorization_id,
+                expected_version,
+            } => {
+                let record = self
+                    .records
+                    .get(&authorization_id)
+                    .ok_or_else(|| failure("not_found", "unknown authorization"))?;
+                if record.status.request.instance_id != instance_id {
+                    return Err(failure("binding_conflict", "instance mismatch"));
+                }
+                if record.status.request.security_version != expected_version {
+                    return Err(failure("generation_conflict", "stale session revoke"));
+                }
+                let request = record.status.request.clone();
+                self.invalidate(&request)?;
+                let record = self
+                    .records
+                    .get_mut(&authorization_id)
+                    .ok_or_else(|| failure("not_found", "authorization disappeared"))?;
+                record.status.state = SessionPolicyState::Revoked;
+                record.status.policy_committed = false;
+                record.status.coverage_ready = false;
+                self.status(authorization_id).map(SessionResponse::Policy)
+            }
+        }
+    }
+    fn apply(&mut self, request: SessionPolicyRequest) -> Result<SessionPolicyStatus, RemoteError> {
+        let instance = self
+            .instances
+            .get(&request.instance_id)
+            .ok_or_else(|| failure("not_found", "unknown instance"))?;
+        if instance.assignment_epoch != request.assignment_epoch {
+            return Err(failure(
+                "registration_conflict",
+                "assignment epoch mismatch",
+            ));
+        }
+        if let Some(record) = self.records.get(&request.authorization_id) {
+            let old = &record.status.request;
+            if record.status.state == SessionPolicyState::Revoked {
+                return Err(failure(
+                    "binding_conflict",
+                    "revoked session epoch is terminal; register a new epoch",
+                ));
+            }
+            if old == &request {
+                return self.status(request.authorization_id);
+            }
+            if old.instance_id != request.instance_id || old.identity != request.identity {
+                return Err(failure(
+                    "binding_conflict",
+                    "authorization identity cannot change",
+                ));
+            }
+            if request.expected_version != old.security_version
+                || request.security_version <= old.security_version
+            {
+                return Err(failure(
+                    "generation_conflict",
+                    "stale or conflicting session version",
+                ));
+            }
+        } else {
+            if request.expected_version != 0 {
+                return Err(failure(
+                    "generation_conflict",
+                    "first session version requires zero expected version",
+                ));
+            }
+            if self.records.values().any(|value| {
+                value.status.request.instance_id == request.instance_id
+                    && value.status.request.identity == request.identity
+            }) {
+                return Err(failure(
+                    "binding_conflict",
+                    "identity already has a stable authorization",
+                ));
+            }
+            let count = self
+                .records
+                .values()
+                .filter(|value| value.status.request.instance_id == request.instance_id)
+                .count();
+            if self.records.len() >= MAX_SESSION_RECORDS || count >= MAX_INSTANCE_SESSIONS {
+                return Err(failure(
+                    "capacity_exceeded",
+                    "retained session record limit",
+                ));
+            }
+        }
+        // 身份摘要相同但原文不同不能共用内核索引。
+        let digest = request
+            .identity
+            .digest()
+            .map_err(|error| failure("invalid_request", error.to_string()))?;
+        for value in self.records.values() {
+            if value.status.request.instance_id == request.instance_id
+                && value.status.request.identity != request.identity
+                && value
+                    .status
+                    .request
+                    .identity
+                    .digest()
+                    .map_err(|error| failure("internal_error", error.to_string()))?
+                    == digest
+            {
+                return Err(failure("binding_conflict", "session encoding collision"));
+            }
+        }
+        if !self.kernel.instance_ready(request.instance_id) {
+            return Err(failure(
+                "unsupported_environment",
+                "instance or delegated carrier not verified",
+            ));
+        }
+        let deadline = self.kernel.deadline_ns(request.valid_until_ms)?;
+        let bytes = serde_json::to_vec(&request)
+            .map_err(|error| failure("invalid_request", error.to_string()))?
+            .len();
+        let old_bytes = self
+            .records
+            .get(&request.authorization_id)
+            .map_or(0, |value| value.bytes);
+        let next = self
+            .metadata_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(bytes);
+        if next > MAX_SESSION_METADATA {
+            // 新版本未准入时仍失效旧授权；版本和摘要保持旧值，客户端可据此明确重试。
+            if let Some(old) = self
+                .records
+                .get(&request.authorization_id)
+                .map(|value| value.status.request.clone())
+            {
+                self.invalidate(&old)?;
+                self.mark_blocked(request.authorization_id);
+            }
+            return Err(failure("capacity_exceeded", "session metadata limit"));
+        }
+        self.invalidate(&request)?;
+        self.mark_blocked(request.authorization_id);
+        let id = request.authorization_id;
+        let status = SessionPolicyStatus {
+            request: request.clone(),
+            deadline_ns: deadline.to_string(),
+            state: SessionPolicyState::Blocked,
+            policy_committed: false,
+            coverage_ready: false,
+            gaps: gaps(),
+        };
+        self.records.insert(
+            id,
+            Record {
+                status,
+                deadline,
+                bytes,
+            },
+        );
+        self.metadata_bytes = next;
+        // 先记录高水位和失效状态；准备/安装失败不会恢复旧宽权限。
+        self.kernel.install(&request, deadline)?;
+        let record = self
+            .records
+            .get_mut(&id)
+            .ok_or_else(|| failure("not_found", "authorization disappeared"))?;
+        record.status.state = SessionPolicyState::Enforced;
+        record.status.policy_committed = true;
+        self.status(id)
+    }
+    fn mark_blocked(&mut self, id: Uuid) {
+        if let Some(old) = self.records.get_mut(&id) {
+            old.status.state = SessionPolicyState::Blocked;
+            old.status.policy_committed = false;
+            old.status.coverage_ready = false;
+        }
+    }
+    fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError> {
+        self.kernel.invalidate(request).map_err(|error| {
+            if let Some(old) = self.records.get_mut(&request.authorization_id) {
+                old.status.state = SessionPolicyState::Degraded;
+                old.status.coverage_ready = false;
+                if !old
+                    .status
+                    .gaps
+                    .iter()
+                    .any(|gap| gap == "session_revocation_indeterminate")
+                {
+                    old.status
+                        .gaps
+                        .push("session_revocation_indeterminate".into());
+                }
+            }
+            failure("commit_indeterminate", error.message)
+        })
+    }
+    fn status(&mut self, id: Uuid) -> Result<SessionPolicyStatus, RemoteError> {
+        let now = self.kernel.monotonic_ns()?;
+        let record = self
+            .records
+            .get_mut(&id)
+            .ok_or_else(|| failure("not_found", "unknown authorization"))?;
+        if !matches!(
+            record.status.state,
+            SessionPolicyState::Revoked | SessionPolicyState::Blocked
+        ) && now >= record.deadline
+        {
+            record.status.state = SessionPolicyState::Expired;
+            record.status.policy_committed = false;
+        }
+        record.status.coverage_ready = record.status.state == SessionPolicyState::Enforced
+            && self
+                .kernel
+                .instance_ready(record.status.request.instance_id);
+        let mut status = record.status.clone();
+        if status.state == SessionPolicyState::Enforced && !status.coverage_ready {
+            status.state = SessionPolicyState::Degraded;
+            status.gaps.push("session_instance_unverified".into());
+        }
+        Ok(status)
+    }
+}
+/// 持有者内的会话执行代理，不把 FD 交付接口暴露给普通 UDS 客户端。
+pub trait SessionExecution: Send {
+    /// worker 失联期间仍有界接收真实拒绝。
+    fn tick(&mut self) {}
+    /// 核验过的父容器视图。
+    fn provide_target(
+        &mut self,
+        target: CgroupTarget,
+        view: std::fs::File,
+    ) -> Result<(), RemoteError>;
+    /// 已登记实例的父目标，用于下发前复查其存活状态。
+    fn registration_for_instance(&self, instance_id: Uuid) -> Option<Uuid>;
+    /// 会话操作。
+    fn execute(&mut self, operation: SessionOperation) -> Result<SessionResponse, RemoteError>;
+    /// 活动会话仍依赖父范围。
+    fn depends_on(&self, registration_id: Uuid) -> bool;
+}
+impl<K: SessionKernel> SessionExecution for SessionController<K> {
+    fn tick(&mut self) {
+        self.refresh_audit();
+    }
+    fn provide_target(
+        &mut self,
+        target: CgroupTarget,
+        view: std::fs::File,
+    ) -> Result<(), RemoteError> {
+        self.kernel.provide_target(target, view)
+    }
+    fn registration_for_instance(&self, instance_id: Uuid) -> Option<Uuid> {
+        self.instances
+            .get(&instance_id)
+            .map(|instance| instance.registration_id)
+    }
+    fn execute(&mut self, operation: SessionOperation) -> Result<SessionResponse, RemoteError> {
+        self.dispatch(operation)
+    }
+    fn depends_on(&self, registration_id: Uuid) -> bool {
+        SessionController::depends_on(self, registration_id)
+    }
+}
+fn gaps() -> Vec<String> {
+    [
+        "candidate_abi_not_product_integration",
+        "existing_memory_mappings_outside_scope",
+        "asynchronous_io_outside_scope",
+        "whole_sidecar_recovery_unavailable",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+/// 可据错误码分流，不把诊断文字当机器协议。
+pub(crate) fn failure(code: &str, message: impl Into<String>) -> RemoteError {
+    RemoteError {
+        code: code.into(),
+        message: message.into(),
+    }
+}
