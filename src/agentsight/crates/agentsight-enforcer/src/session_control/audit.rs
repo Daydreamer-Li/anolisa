@@ -72,11 +72,12 @@ impl<K: SessionKernel> SessionController<K> {
             // 同一授权的业务身份稳定；事件 security_version 保留旧值，绝不改成最新版本。
             let record = self.records.values().find(|record| {
                 Some(record.status.request.instance_id) == event.instance_id
-                    && record.status.request.identity.digest().ok() == Some(event.identity_digest)
+                    && record.status.request.session_key.digest().ok()
+                        == Some(event.identity_digest)
             });
             if let Some(record) = record {
                 event.authorization_id = Some(record.status.request.authorization_id);
-                event.identity = Some(record.status.request.identity.clone());
+                event.session_key = Some(record.status.request.session_key.clone());
             }
             self.audit.sequence = sequence;
             event.sequence = sequence;

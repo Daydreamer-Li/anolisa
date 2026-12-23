@@ -32,7 +32,6 @@ impl SessionKernel for Kernel {
             instance_id: Uuid::new_v4(),
             registration_id,
             instance_key: key,
-            assignment_epoch: "claim-1".into(),
             coverage_ready: self.ready,
             carrier_abi: SESSION_CARRIER_ABI,
         })
@@ -90,14 +89,9 @@ fn setup() -> (SessionController<Kernel>, SessionInstanceStatus) {
     (controller, instance)
 }
 fn request(instance: &SessionInstanceStatus, name: &str) -> SessionPolicyRequest {
-    let mut request = SessionPolicyRequest {
+    SessionPolicyRequest {
         instance_id: instance.instance_id,
-        assignment_epoch: instance.assignment_epoch.clone(),
-        identity: SessionIdentity {
-            channel: "api".into(),
-            session_id: name.into(),
-            session_epoch: "epoch-1".into(),
-        },
+        session_key: SessionKey(name.into()),
         authorization_id: Uuid::new_v4(),
         expected_version: 0,
         security_version: 1,
@@ -107,13 +101,7 @@ fn request(instance: &SessionInstanceStatus, name: &str) -> SessionPolicyRequest
             path: format!("/private/{name}"),
             permissions: 3,
         }],
-        rules_digest: String::new(),
-    };
-    seal(&mut request);
-    request
-}
-fn seal(request: &mut SessionPolicyRequest) {
-    request.rules_digest = request.canonical_digest().unwrap();
+    }
 }
 fn apply(
     controller: &mut SessionController<Kernel>,
@@ -158,7 +146,6 @@ fn independent_sessions_keep_each_others_authorization() {
     apply(&mut controller, &b).unwrap();
     controller
         .dispatch(SessionOperation::Revoke {
-            instance_id: instance.instance_id,
             authorization_id: b.authorization_id,
             expected_version: 1,
         })
@@ -182,7 +169,6 @@ fn tightening_failure_blocks_only_the_affected_session() {
     a.expected_version = 1;
     a.security_version = 2;
     a.grants.clear();
-    seal(&mut a);
     controller.kernel_mut().fail_install = true;
     assert_eq!(
         apply(&mut controller, &a).unwrap_err().code,
@@ -216,7 +202,6 @@ fn stale_update_and_late_revoke_do_not_touch_latest_version() {
     let mut updated = original.clone();
     updated.expected_version = 1;
     updated.security_version = 2;
-    seal(&mut updated);
     apply(&mut controller, &updated).unwrap();
     assert_eq!(
         apply(&mut controller, &original).unwrap_err().code,
@@ -225,7 +210,6 @@ fn stale_update_and_late_revoke_do_not_touch_latest_version() {
     assert_eq!(
         controller
             .dispatch(SessionOperation::Revoke {
-                instance_id: instance.instance_id,
                 authorization_id: original.authorization_id,
                 expected_version: 1
             })
@@ -246,7 +230,6 @@ fn revoked_replay_does_not_resurrect_old_tasks() {
     let req = request(&instance, "a");
     apply(&mut controller, &req).unwrap();
     let revoke = SessionOperation::Revoke {
-        instance_id: instance.instance_id,
         authorization_id: req.authorization_id,
         expected_version: 1,
     };
@@ -259,7 +242,6 @@ fn revoked_replay_does_not_resurrect_old_tasks() {
     let mut next = req;
     next.expected_version = 1;
     next.security_version = 2;
-    seal(&mut next);
     assert_eq!(
         apply(&mut controller, &next).unwrap_err().code,
         "binding_conflict"
@@ -281,45 +263,35 @@ fn expiry_keeps_identity_and_never_extends_on_replay() {
     assert_eq!(status.deadline_ns, "100");
 }
 #[test]
-fn new_epoch_never_reuses_old_authorization_id() {
+fn recreated_session_never_reuses_old_authorization_or_key() {
     let (mut controller, instance) = setup();
     let old = request(&instance, "a");
     apply(&mut controller, &old).unwrap();
-    let mut next = old.clone();
-    next.expected_version = 1;
-    next.security_version = 2;
-    next.identity.session_epoch = "epoch-2".into();
-    seal(&mut next);
+    controller
+        .dispatch(SessionOperation::Revoke {
+            authorization_id: old.authorization_id,
+            expected_version: 1,
+        })
+        .unwrap();
+    let mut next = request(&instance, "a");
     assert_eq!(
         apply(&mut controller, &next).unwrap_err().code,
         "binding_conflict"
     );
-    next.authorization_id = Uuid::new_v4();
-    next.expected_version = 0;
-    seal(&mut next);
+    next.session_key = SessionKey("new-a".into());
     assert!(apply(&mut controller, &next).unwrap().coverage_ready);
     assert_eq!(
-        get(&mut controller, old.authorization_id)
-            .request
-            .identity
-            .session_epoch,
-        "epoch-1"
+        get(&mut controller, old.authorization_id).state,
+        SessionPolicyState::Revoked
     );
 }
 #[test]
-fn instance_or_assignment_mismatch_is_rejected_before_mutation() {
+fn unknown_instance_is_rejected_before_mutation() {
     let (mut controller, instance) = setup();
     let mut req = request(&instance, "a");
-    req.assignment_epoch = "claim-old".into();
-    seal(&mut req);
-    assert_eq!(
-        apply(&mut controller, &req).unwrap_err().code,
-        "registration_conflict"
-    );
-    assert!(controller.kernel().invalidated.is_empty());
     req.instance_id = Uuid::new_v4();
-    seal(&mut req);
     assert_eq!(apply(&mut controller, &req).unwrap_err().code, "not_found");
+    assert!(controller.kernel().invalidated.is_empty());
 }
 #[test]
 fn undelegated_or_unverified_instance_cannot_become_ready() {
@@ -338,24 +310,29 @@ fn undelegated_or_unverified_instance_cannot_become_ready() {
     assert!(!status.coverage_ready);
 }
 #[test]
-fn conflicting_digest_and_unknown_wire_fields_are_rejected() {
+fn changed_same_version_and_legacy_wire_fields_are_rejected() {
     let (mut controller, instance) = setup();
     let mut req = request(&instance, "a");
+    let first = apply(&mut controller, &req).unwrap();
+    assert_eq!(first.request, req);
     req.grants[0].permissions = 7;
     assert_eq!(
         apply(&mut controller, &req).unwrap_err().code,
-        "invalid_request"
+        "generation_conflict"
     );
-    let mut value = serde_json::to_value(SessionOperation::Apply(req)).unwrap();
-    value["params"]["root_pid"] = 123.into();
-    assert!(serde_json::from_value::<SessionOperation>(value).is_err());
+    assert_eq!(controller.kernel().installs, 1);
+    let value = serde_json::to_value(SessionOperation::Apply(req)).unwrap();
+    for field in ["root_pid", "assignment_epoch", "identity", "rules_digest"] {
+        let mut legacy = value.clone();
+        legacy["params"][field] = "legacy".into();
+        assert!(serde_json::from_value::<SessionOperation>(legacy).is_err());
+    }
 }
 #[test]
 fn full_is_not_silently_downgraded() {
     let (mut controller, instance) = setup();
     let mut req = request(&instance, "a");
     req.coverage_mode = CgroupCoverageMode::Full;
-    seal(&mut req);
     assert_eq!(
         apply(&mut controller, &req).unwrap_err().code,
         "invalid_request"
@@ -386,23 +363,16 @@ fn bounded_records_never_evict_live_authorizations() {
     assert!(statuses.iter().all(|status| status.coverage_ready));
 }
 #[test]
-fn canonical_identity_distinguishes_component_boundaries_and_channels() {
-    let a = SessionIdentity {
-        channel: "ab".into(),
-        session_id: "c".into(),
-        session_epoch: "d".into(),
-    };
-    let b = SessionIdentity {
-        channel: "a".into(),
-        session_id: "bc".into(),
-        session_epoch: "d".into(),
-    };
-    assert_ne!(a.digest().unwrap(), b.digest().unwrap());
-    let mut c = a.clone();
-    c.channel = "console".into();
-    assert_ne!(a.digest().unwrap(), c.digest().unwrap());
-    c.session_id = "x".repeat(257);
-    assert!(c.digest().is_err());
+fn session_key_hashes_exact_bytes_and_rejects_invalid_keys() {
+    let a = SessionKey("a".into()).digest().unwrap();
+    assert_eq!(
+        a.map(|byte| format!("{byte:02x}")).concat(),
+        "5dacff4e83e89fd25a28950a1d0264079d74fb55b466e48631571c805a7e0525"
+    );
+    assert_ne!(a, SessionKey("a ".into()).digest().unwrap());
+    for key in ["".into(), " \t".into(), "a\0b".into(), "é".repeat(129)] {
+        assert!(SessionKey(key).digest().is_err());
+    }
 }
 #[test]
 fn original_container_dependency_remains_until_explicit_session_end() {
@@ -412,7 +382,6 @@ fn original_container_dependency_remains_until_explicit_session_end() {
     assert!(controller.depends_on(instance.registration_id));
     controller
         .dispatch(SessionOperation::Revoke {
-            instance_id: instance.instance_id,
             authorization_id: req.authorization_id,
             expected_version: 1,
         })

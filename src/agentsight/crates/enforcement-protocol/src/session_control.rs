@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use crate::{CgroupControlError, CgroupCoverageMode};
 
-/// 与 AW 联调的候选线程表格式，不兼容旧 Slot 载体。
-pub const SESSION_CARRIER_ABI: u32 = 2;
+/// Version 3 uses one session key; version 2 markers are not interchangeable.
+pub const SESSION_CARRIER_ABI: u32 = 3;
 /// 每实例载体行数；冲突拒绝执行，不覆盖其他线程。
 pub const SESSION_CARRIER_ROWS: u32 = 1024;
 /// 每行字节数，内核和写入者必须使用相同布局。
@@ -21,40 +21,27 @@ pub const MAX_INSTANCE_SESSIONS: usize = 64;
 /// 会话请求元数据累计上限。
 pub const MAX_SESSION_METADATA: usize = 512 * 1024;
 
-/// 由可信派发方提供的原始身份；不得在恢复旧任务时替换代次。
+/// Dispatch supplies a new key for each session lifetime, including recreation.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionIdentity {
-    /// 原业务渠道，不使用适配器固定渠道代替。
-    pub channel: String,
-    /// 业务会话 ID。
-    pub session_id: String,
-    /// 同名重建时变化的授权代次。
-    pub session_epoch: String,
-}
-impl SessionIdentity {
-    /// 校验候选编码范围，不截断任何身份分量。
+#[serde(transparent)]
+pub struct SessionKey(pub String);
+
+impl SessionKey {
+    /// Check the exact key without normalizing or truncating it.
     pub fn validate(&self) -> Result<(), CgroupControlError> {
-        for (text, limit) in [
-            (&self.channel, 128),
-            (&self.session_id, 256),
-            (&self.session_epoch, 128),
-        ] {
-            if text.trim().is_empty() || text.len() > limit || text.chars().any(char::is_control) {
-                return Err(invalid("bounded nonblank session identity required"));
-            }
+        let text = &self.0;
+        if text.trim().is_empty() || text.len() > 256 || text.chars().any(char::is_control) {
+            return Err(invalid("bounded nonblank session key required"));
         }
         Ok(())
     }
-    /// 长度前缀区分分量边界；双方独立计算同一个 SHA-256。
+
+    /// Encode the same key on the control and marker paths.
     pub fn digest(&self) -> Result<[u8; 32], CgroupControlError> {
         self.validate()?;
         let mut hash = Sha256::new();
-        hash.update(b"agentsight/session-carrier/v2\0");
-        for text in [&self.channel, &self.session_id, &self.session_epoch] {
-            hash.update((text.len() as u32).to_be_bytes());
-            hash.update(text.as_bytes());
-        }
+        hash.update(b"agentsight/session-carrier/v3\0");
+        hash.update(self.0.as_bytes());
         Ok(hash.finalize().into())
     }
 }
@@ -75,10 +62,8 @@ pub struct SessionFileGrant {
 pub struct SessionPolicyRequest {
     /// Sight 签发、已核验的 Runtime 实例句柄。
     pub instance_id: Uuid,
-    /// 可信沙箱分配批次，必须和实例登记一致。
-    pub assignment_epoch: String,
-    /// 原始派发身份。
-    pub identity: SessionIdentity,
+    /// The immutable key shared by dispatch and policy submission.
+    pub session_key: SessionKey,
     /// 同一身份的稳定授权 ID，不跨实例/身份复用。
     pub authorization_id: Uuid,
     /// 首次 0，更新使用最后查询到的版本。
@@ -91,31 +76,12 @@ pub struct SessionPolicyRequest {
     pub coverage_mode: CgroupCoverageMode,
     /// 授权范围。空集合表示该会话没有任何受管目录权限。
     pub grants: Vec<SessionFileGrant>,
-    /// 完整请求内容的规范摘要，由发送者和接收者独立核对。
-    pub rules_digest: String,
 }
 impl SessionPolicyRequest {
-    /// 摘要不含 CAS 前置版本和摘要字段；重试不能偷偷更改授权期限。
-    pub fn canonical_digest(&self) -> Result<String, CgroupControlError> {
-        let value = (
-            &self.instance_id,
-            &self.assignment_epoch,
-            &self.identity,
-            &self.authorization_id,
-            self.security_version,
-            self.valid_until_ms,
-            self.coverage_mode,
-            &self.grants,
-        );
-        let bytes =
-            serde_json::to_vec(&value).map_err(|_| invalid("session serialization failed"))?;
-        Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
-    }
     /// 仅校验类型与内容，不代表真实对象和内核执行已就绪。
     pub fn validate(&self) -> Result<(), CgroupControlError> {
         ids(&[self.instance_id, self.authorization_id])?;
-        self.identity.validate()?;
-        text(&self.assignment_epoch)?;
+        self.session_key.validate()?;
         if self.security_version == 0
             || self.security_version <= self.expected_version
             || self.valid_until_ms == 0
@@ -143,9 +109,6 @@ impl SessionPolicyRequest {
                     "normalized non-root directory and operation mask required",
                 ));
             }
-        }
-        if self.rules_digest != self.canonical_digest()? {
-            return Err(invalid("session rules digest mismatch"));
         }
         Ok(())
     }
@@ -190,8 +153,6 @@ pub enum SessionOperation {
     },
     /// 失效后仍保留身份，不退回无会话基线。
     Revoke {
-        /// 实例句柄。
-        instance_id: Uuid,
         /// 稳定授权 ID。
         authorization_id: Uuid,
         /// 必须匹配最后确认的版本。
@@ -217,11 +178,10 @@ impl SessionOperation {
             Self::Get { authorization_id } => ids(&[*authorization_id]),
             Self::List { instance_id } => ids(&[*instance_id]),
             Self::Revoke {
-                instance_id,
                 authorization_id,
                 expected_version,
             } => {
-                ids(&[*instance_id, *authorization_id])?;
+                ids(&[*authorization_id])?;
                 if *expected_version == 0 {
                     return Err(invalid("committed session version required"));
                 }
@@ -265,7 +225,7 @@ pub enum SessionPolicyState {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionPolicyStatus {
-    /// 完整不可变请求，用于跨组件核对身份、版本、摘要、期限和模式。
+    /// 原样返回请求，调用方可直接核对授权内容。
     pub request: SessionPolicyRequest,
     /// 执行端固定截止时间，不在重试时延长。
     pub deadline_ns: String,
@@ -289,8 +249,6 @@ pub struct SessionInstanceStatus {
     pub registration_id: Uuid,
     /// 可信对象键。
     pub instance_key: Uuid,
-    /// 沙箱领取批次。
-    pub assignment_epoch: String,
     /// 内核实例核验及载体交付是否完成。
     pub coverage_ready: bool,
     /// 候选线程表格式。
@@ -308,7 +266,7 @@ pub struct SessionAuditEvent {
     /// 对应稳定授权；未安装的身份没有授权 ID。
     pub authorization_id: Option<Uuid>,
     /// 原始业务身份；缺少可靠关联时为空。
-    pub identity: Option<SessionIdentity>,
+    pub session_key: Option<SessionKey>,
     /// 内核读到的完整身份摘要。
     pub identity_digest: [u8; 32],
     /// 拒绝时版本，不用最新版本替换。
@@ -366,13 +324,6 @@ pub enum SessionResponse {
 fn ids(values: &[Uuid]) -> Result<(), CgroupControlError> {
     if values.iter().any(Uuid::is_nil) {
         Err(invalid("nonzero identity required"))
-    } else {
-        Ok(())
-    }
-}
-fn text(value: &str) -> Result<(), CgroupControlError> {
-    if value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
-        Err(invalid("bounded assignment epoch required"))
     } else {
         Ok(())
     }

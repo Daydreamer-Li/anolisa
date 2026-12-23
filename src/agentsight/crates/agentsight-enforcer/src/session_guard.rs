@@ -290,7 +290,7 @@ impl NativeSessionKernel {
             .instances
             .get(&request.instance_id)
             .ok_or_else(|| failure("not_found", "unknown session instance"))?;
-        let mut key = request.identity.digest().map_err(kernel_error)?.to_vec();
+        let mut key = request.session_key.digest().map_err(kernel_error)?.to_vec();
         key.extend(instance.number.to_ne_bytes());
         key.extend(0_u32.to_ne_bytes());
         Ok(key)
@@ -308,7 +308,7 @@ impl SessionKernel for NativeSessionKernel {
                 sequence: 0,
                 instance_id: instance.map(|value| value.status.instance_id),
                 authorization_id: None,
-                identity: None,
+                session_key: None,
                 identity_digest: raw.identity_digest,
                 security_version: raw.security_version,
                 timestamp_ns: raw.timestamp_ns.to_string(),

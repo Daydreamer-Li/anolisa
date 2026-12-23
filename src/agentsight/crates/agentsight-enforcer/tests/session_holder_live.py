@@ -13,7 +13,7 @@ import sys
 import time
 import uuid
 
-from session_native_live import identity, inspect_carrier_fd, seal
+from session_native_live import CARRIER_ABI, inspect_carrier_fd
 
 
 def run(harness_binary, enforcer_binary):
@@ -120,7 +120,7 @@ def run(harness_binary, enforcer_binary):
             inspector.stdin.close()
             assert inspector.wait(timeout=5) == 0
             proof = {key: target[key] for key in ('cgroup_id', 'hierarchy', 'kernel_boot_id')}
-            proof.update(instance_key=str(uuid.uuid4()), assignment_epoch='claim-1', kernel_pid=pid,
+            proof.update(instance_key=str(uuid.uuid4()), kernel_pid=pid,
                          start_boottime_ns=inspected['start'], pid_namespace_inode=metadata['namespace'],
                          pid_namespace_level=1, managed_directories=['/a', '/b'])
             configs = {'cgroup': dict(version=1, trusted_uid=os.geteuid(), observed_kubernetes=dict(
@@ -174,7 +174,7 @@ def run(harness_binary, enforcer_binary):
                     try:
                         abi, rows, stride, status = json.loads(data)
                         assert not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) and len(fds) == 1
-                        assert (abi, rows, stride) == (2, 1024, 64) and status['instance_key'] == proof['instance_key']
+                        assert (abi, rows, stride) == (CARRIER_ABI, 1024, 64) and status['instance_key'] == proof['instance_key']
                         map_id = inspect_carrier_fd(fds[0])
                         downstream.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)])
                         mapped = json.loads(peer.recv(16384))
@@ -195,36 +195,57 @@ def run(harness_binary, enforcer_binary):
             check('startup_probe_uses_unmanaged_file', control(peer, 'read', path=str(view / 'control')).get('value') == 'unrelated')
             instance = session('register_instance', params)
             check('verified_instance_ready', instance['coverage_ready'])
-            policy = seal(dict(instance_id=instance['instance_id'], assignment_epoch='claim-1', identity=identity('a'),
-                               authorization_id=str(uuid.uuid4()), expected_version=0, security_version=1,
-                               valid_until_ms=int(time.time() * 1000) + 60000, coverage_mode='file_syscalls',
-                               grants=[dict(path='/a', permissions=3)], rules_digest=''))
+            policy = dict(instance_id=instance['instance_id'], session_key='a',
+                          authorization_id=str(uuid.uuid4()), expected_version=0, security_version=1,
+                          valid_until_ms=int(time.time() * 1000) + 60000, coverage_mode='file_syscalls',
+                          grants=[dict(path='/a', permissions=3)])
             check('policy_ready', session('apply', policy)['coverage_ready'])
-            control(peer, 'mark', identity=identity('a'))
+            control(peer, 'mark', session_key='a')
             check('own_file_allowed', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
             check('baseline_deny_wins', control(peer, 'read', path=str(view / 'a/baseline')).get('errno') == 1)
             check('other_session_file_denied', control(peer, 'read', path=str(view / 'b/file')).get('errno') == 1)
-            policy_b = seal({**policy, 'identity': identity('b'), 'authorization_id': str(uuid.uuid4()),
-                             'grants': [dict(path='/b', permissions=3)]})
+            policy_b = {**policy, 'session_key': 'b', 'authorization_id': str(uuid.uuid4()),
+                        'grants': [dict(path='/b', permissions=3)]}
             check('second_session_ready', session('apply', policy_b)['coverage_ready'])
-            control(peer, 'mark', identity=identity('b'))
+            control(peer, 'mark', session_key='b')
             check('same_thread_can_read_b_after_switch', control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
             check('same_thread_cannot_read_a_as_b', control(peer, 'read', path=str(view / 'a/file')).get('errno') == 1)
-            control(peer, 'mark', identity=identity('a'))
+            control(peer, 'mark', session_key='a')
             os.kill(first_worker, signal.SIGKILL)
             check('replacement_worker', worker(holder, first_worker) != first_worker)
             check('policy_kept', session('get', {'authorization_id': policy['authorization_id']})['coverage_ready'])
             check('denial_kept', control(peer, 'read', path=str(view / 'b/file')).get('errno') == 1)
             check('audit_kept', bool(session('get_audit', dict(after_sequence=0, limit=64))['events']))
-            session('revoke', dict(instance_id=instance['instance_id'], authorization_id=policy['authorization_id'], expected_version=1))
-            check('revoked_access_denied', control(peer, 'read', path=str(view / 'a/file')).get('errno') == 1)
-            control(peer, 'mark', identity=identity('b'))
+            empty = {**policy, 'expected_version': 1, 'security_version': 2, 'grants': []}
+            cleared = session('apply', empty)
+            check('empty_grants_committed', cleared['state'] == 'enforced' and cleared['policy_committed']
+                  and cleared['coverage_ready'] and cleared['request'] == empty)
+            check('empty_grants_denies_previously_allowed_file',
+                  control(peer, 'read', path=str(view / 'a/file')).get('errno') == errno.EPERM)
+            check('empty_grants_leaves_unmanaged_file_access',
+                  control(peer, 'read', path=str(view / 'control')).get('value') == 'unrelated')
+            control(peer, 'mark', session_key='b')
+            check('empty_grants_does_not_affect_b', control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
+            control(peer, 'mark', session_key='a')
+            restored = {**policy, 'expected_version': 2, 'security_version': 3}
+            check('restore_commits_new_version', session('apply', restored)['request'] == restored)
+            check('restore_works_with_existing_marker', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
+            check('restoring_does_not_override_baseline',
+                  control(peer, 'read', path=str(view / 'a/baseline')).get('errno') == errno.EPERM)
+            session('revoke', dict(authorization_id=policy['authorization_id'], expected_version=1),
+                    expected_error='generation_conflict')
+            check('stale_revoke_does_not_remove_restored_access', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
+            session('revoke', dict(authorization_id=policy['authorization_id'], expected_version=3))
+            session('apply', {**restored, 'expected_version': 3, 'security_version': 4},
+                    expected_error='binding_conflict')
+            check('revoked_access_denied', control(peer, 'read', path=str(view / 'a/file')).get('errno') == errno.EPERM)
+            control(peer, 'mark', session_key='b')
             check('revoking_a_does_not_affect_b', control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
-            session('revoke', dict(instance_id=instance['instance_id'], authorization_id=policy_b['authorization_id'], expected_version=1))
+            session('revoke', dict(authorization_id=policy_b['authorization_id'], expected_version=1))
             request(dict(command='detach_cgroup_file_policy', params={key: baseline[key] for key in ('binding_id',)} |
                          dict(registration_id=registered['registration_id'], expected_generation=baseline['generation'])))
             request(dict(command='release_cgroup_target', params=dict(registration_id=registered['registration_id'])))
-            new_policy = seal({**policy, 'identity': identity('a', 'epoch-2'), 'authorization_id': str(uuid.uuid4())})
+            new_policy = {**policy, 'session_key': 'new-a', 'authorization_id': str(uuid.uuid4())}
             session('apply', new_policy, expected_error='target_stale')
             check('released_target_cannot_accept_new_session_policy', True)
             print(output / 'result.json')

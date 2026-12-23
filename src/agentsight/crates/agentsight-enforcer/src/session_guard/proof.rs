@@ -16,8 +16,6 @@ pub struct SessionInstanceProof {
     pub hierarchy: CgroupHierarchy,
     /// 内核启动身份。
     pub kernel_boot_id: Uuid,
-    /// 沙箱领取批次。
-    pub assignment_epoch: String,
     /// 可信启动器取得的初始 namespace TGID。
     pub kernel_pid: u32,
     /// 内核原始 start_boottime 纳秒，不能用 /proc stat 的 tick 近似代替。
@@ -38,9 +36,6 @@ impl SessionInstanceProof {
             || self.start_boottime_ns == 0
             || self.pid_namespace_inode == 0
             || self.pid_namespace_level >= 32
-            || self.assignment_epoch.trim().is_empty()
-            || self.assignment_epoch.len() > 256
-            || self.assignment_epoch.chars().any(char::is_control)
             || self.managed_directories.is_empty()
             || self.managed_directories.len() > 64
         {

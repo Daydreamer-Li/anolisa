@@ -17,26 +17,11 @@ import time
 import uuid
 
 
-def identity(name, epoch='epoch-1'):
-    return {'channel': 'api', 'session_id': name, 'session_epoch': epoch}
+CARRIER_ABI = 3
 
 
-def digest(value):
-    result = hashlib.sha256(b'agentsight/session-carrier/v2\0')
-    for name in ['channel', 'session_id', 'session_epoch']:
-        raw = value[name].encode('utf-8')
-        result.update(struct.pack('>I', len(raw)))
-        result.update(raw)
-    return result.digest()
-
-
-def seal(request):
-    content = [request['instance_id'], request['assignment_epoch'], request['identity'],
-               request['authorization_id'], request['security_version'], request['valid_until_ms'],
-               request['coverage_mode'], request['grants']]
-    raw = json.dumps(content, separators=(',', ':'), ensure_ascii=False).encode()
-    request['rules_digest'] = 'sha256:' + hashlib.sha256(raw).hexdigest()
-    return request
+def digest(key):
+    return hashlib.sha256(b'agentsight/session-carrier/v3\0' + key.encode('utf-8')).digest()
 
 
 def inspect_carrier_fd(fd):
@@ -164,7 +149,7 @@ def actor(root, run, restricted=False):
                 if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(fds) != 1:
                     raise RuntimeError('invalid carrier delegation')
                 metadata = json.loads(raw)
-                if metadata[:3] != [2, 1024, 64]:
+                if metadata[:3] != [CARRIER_ABI, 1024, 64]:
                     raise RuntimeError('wrong delegation metadata')
                 try:
                     marker = Marker(fds[0], verify_on_receiver=not restricted)
@@ -175,7 +160,7 @@ def actor(root, run, restricted=False):
             elif operation == 'reset_fault':
                 marker.reset_fault()
             elif operation == 'mark':
-                marker.write(request.get('identity'), request.get('partial', False), request.get('foreign', False))
+                marker.write(request.get('session_key'), request.get('partial', False), request.get('foreign', False))
             elif operation == 'read':
                 result = {'value': Path(request['path']).read_text()}
             elif operation == 'write':
@@ -195,7 +180,7 @@ def actor(root, run, restricted=False):
                 result = {'code': child.returncode, 'stdout': out, 'stderr': error}
             elif operation == 'threads':
                 def work(name):
-                    marker.write(identity(name))
+                    marker.write(name)
                     try:
                         return {'value': Path(request['view'], name, 'secret').read_text(), 'tid': ctypes.CDLL(None).syscall(186)}
                     finally:
@@ -287,7 +272,7 @@ def verify(binary):
             inspected = call({'fixture': 'inspect', 'pid': kernel_pid, 'namespace': metadata['namespace'], 'level': 1})
             key = str(uuid.uuid4())
             proof = {'instance_key': key, 'cgroup_id': target['cgroup_id'], 'hierarchy': 'v1_memory',
-                     'kernel_boot_id': target['kernel_boot_id'], 'assignment_epoch': 'claim-1', 'kernel_pid': kernel_pid,
+                     'kernel_boot_id': target['kernel_boot_id'], 'kernel_pid': kernel_pid,
                      'start_boottime_ns': inspected['start'], 'pid_namespace_inode': metadata['namespace'],
                      'pid_namespace_level': 1, 'managed_directories': ['/a', '/b']}
             call({'fixture': 'configure', 'proof': proof})
@@ -302,66 +287,66 @@ def verify(binary):
             record('verified_delegated_instance', instance, instance['coverage_ready'] and metadata['local_pid'] == 1)
             current = []
             for name in ['a', 'b']:
-                policy = seal({'instance_id': instance['instance_id'], 'assignment_epoch': 'claim-1', 'identity': identity(name),
-                               'authorization_id': str(uuid.uuid4()), 'expected_version': 0, 'security_version': 1,
-                               'valid_until_ms': int(time.time() * 1000) + 60000, 'coverage_mode': 'file_syscalls',
-                               'grants': [{'path': '/' + name, 'permissions': 7}], 'rules_digest': ''})
+                policy = {'instance_id': instance['instance_id'], 'session_key': name,
+                          'authorization_id': str(uuid.uuid4()), 'expected_version': 0, 'security_version': 1,
+                          'valid_until_ms': int(time.time() * 1000) + 60000, 'coverage_mode': 'file_syscalls',
+                          'grants': [{'path': '/' + name, 'permissions': 7}]}
                 reply = call({'command': 'apply', 'params': policy})['data']
                 record('session_policy_' + name, reply, reply['state'] == 'enforced' and reply['coverage_ready'])
                 current.append(policy)
             policies.append(current)
         first, second = connections
-        control(first, 'mark', identity=identity('a'))
-        control(second, 'mark', identity=identity('b'))
+        control(first, 'mark', session_key='a')
+        control(second, 'mark', session_key='b')
         record('same_local_tid_separate_instances_a', result := control(first, 'read', path=str(view / 'a/secret')), result.get('value') == 'a')
         record('same_local_tid_separate_instances_b', result := control(second, 'read', path=str(view / 'b/secret')), result.get('value') == 'b')
         record('cross_session_read_denied', result := control(first, 'read', path=str(view / 'b/secret')), result.get('errno') == 1)
         record('shell_inherits_a_and_reads_own', result := control(first, 'shell', path=str(view / 'a/secret')), result.get('code') == 0 and result.get('stdout') == 'a')
         record('shell_inherits_a_and_cannot_read_b', result := control(first, 'shell', path=str(view / 'b/secret')), result.get('code') != 0 and not result.get('stdout'))
         pending_shell = control(first, 'start_shell', path=str(view / 'b/secret'))
-        control(first, 'mark', identity=identity('b'))
+        control(first, 'mark', session_key='b')
         record('parent_switch_does_not_relabel_child', result := control(first, 'finish_shell', token=pending_shell['token']), result.get('code') != 0 and not result.get('stdout'))
         record('actual_pool_threads_mark_each_task', result := control(first, 'threads', view=str(view)), sorted(item['value'] for item in result.get('results', [])) == ['a', 'b'] and all(item['tid'] != 1 for item in result.get('results', [])))
-        control(first, 'mark', identity=identity('b'))
+        control(first, 'mark', session_key='b')
         record('same_thread_switches_to_b', result := control(first, 'read', path=str(view / 'b/secret')), result.get('value') == 'b')
         control(first, 'mark')
         record('missing_marker_denies_private', result := control(first, 'read', path=str(view / 'a/secret')), result.get('errno') == 1)
         record('missing_marker_allows_unrelated', result := control(first, 'read', path=str(view / 'control')), result.get('value') == 'unrelated')
-        control(first, 'mark', identity=identity('a'), partial=True)
+        control(first, 'mark', session_key='a', partial=True)
         record('partial_marker_denied', result := control(first, 'read', path=str(view / 'a/secret')), result.get('errno') == 1)
-        control(first, 'mark', identity=identity('a'), foreign=True)
+        control(first, 'mark', session_key='a', foreign=True)
         record('foreign_thread_owner_denied', result := control(first, 'read', path=str(view / 'a/secret')), result.get('errno') == 1)
-        record('writer_refuses_conflicting_owner', result := control(first, 'mark', identity=identity('a')), 'error' in result)
+        record('writer_refuses_conflicting_owner', result := control(first, 'mark', session_key='a'), 'error' in result)
         control(first, 'reset_fault')
-        control(first, 'mark', identity=identity('a'))
+        control(first, 'mark', session_key='a')
         record('new_file_inherits_directory_permission', result := control(first, 'write', path=str(view / 'a/new')), not result)
         record('cross_session_write_has_no_effect', result := control(first, 'write', path=str(view / 'b/secret')), result.get('errno') == 1 and (view / 'b/secret').read_text() == 'b')
         record('unrelated_metadata_is_allowed', result := control(first, 'metadata', path=str(view / 'a/secret')), not result)
         old = policies[0][1]
-        control(first, 'mark', identity=identity('b'))
+        control(first, 'mark', session_key='b')
         pending_shell = control(first, 'start_shell', path=str(view / 'b/secret'))
-        call({'command': 'revoke', 'params': {'instance_id': old['instance_id'], 'authorization_id': old['authorization_id'], 'expected_version': 1}})
+        call({'command': 'revoke', 'params': {'authorization_id': old['authorization_id'], 'expected_version': 1}})
         record('revocation_reaches_old_shell', result := control(first, 'finish_shell', token=pending_shell['token']), result.get('code') != 0 and not result.get('stdout'))
-        control(first, 'mark', identity=identity('b'))
+        control(first, 'mark', session_key='b')
         record('revoked_identity_denied', result := control(first, 'read', path=str(view / 'b/secret')), result.get('errno') == 1)
         record('other_instance_b_is_unchanged', result := control(second, 'read', path=str(view / 'b/secret')), result.get('value') == 'b')
-        replacement = seal({**old, 'identity': identity('b', 'epoch-2'), 'authorization_id': str(uuid.uuid4())})
+        replacement = {**old, 'session_key': 'new-b', 'authorization_id': str(uuid.uuid4())}
         call({'command': 'apply', 'params': replacement})
-        record('old_epoch_cannot_use_new_authorization', result := control(first, 'read', path=str(view / 'b/secret')), result.get('errno') == 1)
-        control(first, 'mark', identity=identity('b', 'epoch-2'))
-        record('new_epoch_reads_own_directory', result := control(first, 'read', path=str(view / 'b/secret')), result.get('value') == 'b')
+        record('old_key_cannot_use_new_authorization', result := control(first, 'read', path=str(view / 'b/secret')), result.get('errno') == 1)
+        control(first, 'mark', session_key='new-b')
+        record('new_key_reads_own_directory', result := control(first, 'read', path=str(view / 'b/secret')), result.get('value') == 'b')
         a = policies[0][0]
-        failed = seal({**a, 'expected_version': 1, 'security_version': 2, 'grants': [{'path': '/a/missing-dir', 'permissions': 1}]})
+        failed = {**a, 'expected_version': 1, 'security_version': 2, 'grants': [{'path': '/a/missing-dir', 'permissions': 1}]}
         failure = call({'command': 'apply', 'params': failed}, allow_error=True)
         record('real_update_install_failure', failure, 'Err' in failure)
         status = call({'command': 'get', 'params': {'authorization_id': a['authorization_id']}})['data']
         record('failed_update_is_not_ready', status, status['state'] == 'blocked' and not status['coverage_ready'])
-        control(first, 'mark', identity=identity('a'))
+        control(first, 'mark', session_key='a')
         record('failed_update_does_not_keep_old_wide_access', result := control(first, 'read', path=str(view / 'a/secret')), result.get('errno') == 1)
-        recovered = seal({**a, 'expected_version': 2, 'security_version': 3})
+        recovered = {**a, 'expected_version': 2, 'security_version': 3}
         call({'command': 'apply', 'params': recovered})
         record('later_version_can_recover_blocked_session', result := control(first, 'read', path=str(view / 'a/secret')), result.get('value') == 'a')
-        expired = seal({**recovered, 'expected_version': 3, 'security_version': 4, 'valid_until_ms': int(time.time() * 1000) + 300})
+        expired = {**recovered, 'expected_version': 3, 'security_version': 4, 'valid_until_ms': int(time.time() * 1000) + 300}
         call({'command': 'apply', 'params': expired})
         time.sleep(0.4)
         record('kernel_deadline_denies_without_detach', result := control(first, 'read', path=str(view / 'a/secret')), result.get('errno') == 1)

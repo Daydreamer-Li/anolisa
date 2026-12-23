@@ -109,6 +109,29 @@ fn observed_registration_document_decodes_as_a_v5_request() {
     target.kubernetes_identity().unwrap();
 }
 
+#[test]
+fn documented_session_requests_decode_as_real_wire_types() {
+    let document = include_str!("../../../docs/design/session-file-guard-integration_zh.md");
+    let mut keys = Vec::new();
+    for block in document.split("```json\n").skip(1) {
+        let (json, _) = block.split_once("\n```").unwrap();
+        let request: Request = serde_json::from_str(json).unwrap();
+        assert_eq!(request.protocol_version, PROTOCOL_VERSION);
+        let Command::Cgroup(request) = request.command else {
+            panic!("not a cgroup request");
+        };
+        request.validate().unwrap();
+        match request.operation {
+            CgroupOperation::Session(SessionOperation::Apply(policy)) => {
+                keys.push(policy.session_key.0);
+            }
+            CgroupOperation::Session(SessionOperation::GetCapabilities) => {}
+            _ => panic!("unexpected session request"),
+        }
+    }
+    assert_eq!(keys, ["example-session-a", "example-session-b"]);
+}
+
 fn assert_documented_status(status: &CgroupBindingStatus) {
     status.target.validate().unwrap();
     assert!(!status.binding_id.is_nil());

@@ -148,7 +148,6 @@ impl NativeSessionKernel {
             instance_id: Uuid::new_v4(),
             registration_id,
             instance_key: key,
-            assignment_epoch: proof.assignment_epoch.clone(),
             coverage_ready: false,
             carrier_abi: SESSION_CARRIER_ABI,
         };

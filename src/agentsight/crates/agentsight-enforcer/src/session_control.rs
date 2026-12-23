@@ -169,7 +169,6 @@ impl<K: SessionKernel> SessionController<K> {
                 Ok(SessionResponse::Policies(statuses))
             }
             SessionOperation::Revoke {
-                instance_id,
                 authorization_id,
                 expected_version,
             } => {
@@ -177,9 +176,6 @@ impl<K: SessionKernel> SessionController<K> {
                     .records
                     .get(&authorization_id)
                     .ok_or_else(|| failure("not_found", "unknown authorization"))?;
-                if record.status.request.instance_id != instance_id {
-                    return Err(failure("binding_conflict", "instance mismatch"));
-                }
                 if record.status.request.security_version != expected_version {
                     return Err(failure("generation_conflict", "stale session revoke"));
                 }
@@ -197,28 +193,21 @@ impl<K: SessionKernel> SessionController<K> {
         }
     }
     fn apply(&mut self, request: SessionPolicyRequest) -> Result<SessionPolicyStatus, RemoteError> {
-        let instance = self
-            .instances
-            .get(&request.instance_id)
-            .ok_or_else(|| failure("not_found", "unknown instance"))?;
-        if instance.assignment_epoch != request.assignment_epoch {
-            return Err(failure(
-                "registration_conflict",
-                "assignment epoch mismatch",
-            ));
+        if !self.instances.contains_key(&request.instance_id) {
+            return Err(failure("not_found", "unknown instance"));
         }
         if let Some(record) = self.records.get(&request.authorization_id) {
             let old = &record.status.request;
             if record.status.state == SessionPolicyState::Revoked {
                 return Err(failure(
                     "binding_conflict",
-                    "revoked session epoch is terminal; register a new epoch",
+                    "revoked session is terminal; use a new session key and authorization ID",
                 ));
             }
             if old == &request {
                 return self.status(request.authorization_id);
             }
-            if old.instance_id != request.instance_id || old.identity != request.identity {
+            if old.instance_id != request.instance_id || old.session_key != request.session_key {
                 return Err(failure(
                     "binding_conflict",
                     "authorization identity cannot change",
@@ -241,7 +230,7 @@ impl<K: SessionKernel> SessionController<K> {
             }
             if self.records.values().any(|value| {
                 value.status.request.instance_id == request.instance_id
-                    && value.status.request.identity == request.identity
+                    && value.status.request.session_key == request.session_key
             }) {
                 return Err(failure(
                     "binding_conflict",
@@ -262,16 +251,16 @@ impl<K: SessionKernel> SessionController<K> {
         }
         // 身份摘要相同但原文不同不能共用内核索引。
         let digest = request
-            .identity
+            .session_key
             .digest()
             .map_err(|error| failure("invalid_request", error.to_string()))?;
         for value in self.records.values() {
             if value.status.request.instance_id == request.instance_id
-                && value.status.request.identity != request.identity
+                && value.status.request.session_key != request.session_key
                 && value
                     .status
                     .request
-                    .identity
+                    .session_key
                     .digest()
                     .map_err(|error| failure("internal_error", error.to_string()))?
                     == digest
@@ -298,7 +287,7 @@ impl<K: SessionKernel> SessionController<K> {
             .saturating_sub(old_bytes)
             .saturating_add(bytes);
         if next > MAX_SESSION_METADATA {
-            // 新版本未准入时仍失效旧授权；版本和摘要保持旧值，客户端可据此明确重试。
+            // 新版本未准入时仍失效旧授权；保留旧请求供客户端对账。
             if let Some(old) = self
                 .records
                 .get(&request.authorization_id)
