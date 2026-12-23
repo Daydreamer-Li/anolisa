@@ -167,6 +167,8 @@ def actor(root, run, restricted=False):
                 Path(request['path']).write_text('changed')
             elif operation == 'unlink':
                 Path(request['path']).unlink()
+            elif operation == 'rename':
+                Path(request['path']).rename(request['destination'])
             elif operation == 'shell':
                 child = subprocess.run(['/bin/sh', '-c', 'cat "$1"', '_', request['path']], capture_output=True, text=True)
                 result = {'code': child.returncode, 'stdout': child.stdout, 'stderr': child.stderr}
@@ -191,6 +193,43 @@ def actor(root, run, restricted=False):
                 Path(request['path']).mkdir()
             elif operation == 'metadata':
                 Path(request['path']).chmod(0o600)
+            elif operation == 'lifetime_probe':
+                driver, probe = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                if os.fork() == 0:
+                    driver.close()
+                    connection.close()
+                    control.close()
+                    carrier.close()
+                    while probe.recv(16):
+                        try:
+                            outcome = {'value': Path(request['path']).read_text()}
+                        except OSError as error:
+                            outcome = {'errno': error.errno}
+                        probe.send(json.dumps(outcome).encode())
+                    os._exit(0)
+                probe.close()
+                connection.sendmsg([b'{}'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [driver.fileno()]))])
+                driver.close()
+                continue
+            elif operation == 'exit_leader':
+                # 测试驱动等待主线程退出，再命令剩余线程访问文件。
+                from threading import Thread
+
+                def final_worker():
+                    marker.write(request['session_key'])
+                    command = connection.recv(16)
+                    if command != b'read':
+                        os._exit(1)
+                    connection.send(json.dumps({'value': Path(request['path']).read_text()}).encode())
+                    if connection.recv(16) != b'exit':
+                        os._exit(1)
+                    os._exit(0)
+
+                connection.settimeout(5)
+                Thread(target=final_worker).start()
+                connection.send(b'{}')
+                ctypes.CDLL(None).syscall(60, 0)  # x86_64：仅退出当前线程。
+                raise RuntimeError('thread exit returned')
             elif operation == 'stop':
                 connection.send(json.dumps(result).encode())
                 break
@@ -381,8 +420,15 @@ def verify(binary):
 
 
 if __name__ == '__main__':
-    if sys.argv[1] in ('--actor', '--restricted-actor'):
+    if sys.argv[1] in ('--actor', '--restricted-child'):
         Path(sys.argv[3]).mkdir(mode=0o700, exist_ok=True)
-        actor(sys.argv[2], sys.argv[3], restricted=sys.argv[1] == '--restricted-actor')
+        restricted = sys.argv[1] == '--restricted-child'
+        if restricted and (child := os.fork()) != 0:
+            # 保留 PID 命名空间的 init，避免 Runtime 退出时内核自动杀掉探测后代。
+            import signal
+            os.waitpid(child, 0)
+            while True:
+                signal.pause()
+        actor(sys.argv[2], sys.argv[3], restricted=restricted)
     else:
         verify(str(Path(sys.argv[1]).resolve()))

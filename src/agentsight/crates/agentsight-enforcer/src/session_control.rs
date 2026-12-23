@@ -37,13 +37,15 @@ pub trait SessionKernel: Send {
     ) -> Result<SessionInstanceStatus, RemoteError>;
     /// 核验实际实例、载体交付和内核状态。
     fn instance_ready(&self, instance_id: Uuid) -> bool;
+    /// 只有内核明确标记退出才返回真，不把未知状态当成销毁。
+    fn instance_destroyed(&self, instance_id: Uuid) -> bool;
     /// 保留失效记录，使该身份不能退回宽松基线。
     fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError>;
     /// 准备对象/规则并提交固定期限；失败后该会话必须保持失效。
     fn install(
         &mut self,
         request: &SessionPolicyRequest,
-        deadline_ns: u64,
+        deadline_ns: Option<u64>,
     ) -> Result<(), RemoteError>;
     /// 当前单调时间，必须与 BPF ktime 采用同一时钟。
     fn monotonic_ns(&self) -> Result<u64, RemoteError>;
@@ -53,7 +55,7 @@ pub trait SessionKernel: Send {
 
 struct Record {
     status: SessionPolicyStatus,
-    deadline: u64,
+    deadline: Option<u64>,
     bytes: usize,
 }
 
@@ -90,13 +92,14 @@ impl<K: SessionKernel> SessionController<K> {
             .values()
             .filter(|instance| instance.registration_id == registration_id)
             .any(|instance| {
-                self.records.values().any(|record| {
-                    record.status.request.instance_id == instance.instance_id
-                        && !matches!(
-                            record.status.state,
-                            SessionPolicyState::Revoked | SessionPolicyState::Expired
-                        )
-                })
+                !self.kernel.instance_destroyed(instance.instance_id)
+                    && self.records.values().any(|record| {
+                        record.status.request.instance_id == instance.instance_id
+                            && !matches!(
+                                record.status.state,
+                                SessionPolicyState::Revoked | SessionPolicyState::Expired
+                            )
+                    })
             })
     }
     /// 执行候选操作；无副作用错误与提交未知错误分别返回。
@@ -196,6 +199,9 @@ impl<K: SessionKernel> SessionController<K> {
         if !self.instances.contains_key(&request.instance_id) {
             return Err(failure("not_found", "unknown instance"));
         }
+        if self.kernel.instance_destroyed(request.instance_id) {
+            return Err(failure("target_stale", "session instance was destroyed"));
+        }
         if let Some(record) = self.records.get(&request.authorization_id) {
             let old = &record.status.request;
             if record.status.state == SessionPolicyState::Revoked {
@@ -274,7 +280,10 @@ impl<K: SessionKernel> SessionController<K> {
                 "instance or delegated carrier not verified",
             ));
         }
-        let deadline = self.kernel.deadline_ns(request.valid_until_ms)?;
+        let deadline = request
+            .valid_until_ms
+            .map(|until| self.kernel.deadline_ns(until))
+            .transpose()?;
         let bytes = serde_json::to_vec(&request)
             .map_err(|error| failure("invalid_request", error.to_string()))?
             .len();
@@ -303,7 +312,7 @@ impl<K: SessionKernel> SessionController<K> {
         let id = request.authorization_id;
         let status = SessionPolicyStatus {
             request: request.clone(),
-            deadline_ns: deadline.to_string(),
+            deadline_ns: deadline.map(|value| value.to_string()),
             state: SessionPolicyState::Blocked,
             policy_committed: false,
             coverage_ready: false,
@@ -360,10 +369,24 @@ impl<K: SessionKernel> SessionController<K> {
             .records
             .get_mut(&id)
             .ok_or_else(|| failure("not_found", "unknown authorization"))?;
-        if !matches!(
+        if self
+            .kernel
+            .instance_destroyed(record.status.request.instance_id)
+        {
+            record.status.state = SessionPolicyState::Revoked;
+            record.status.policy_committed = false;
+            if !record
+                .status
+                .gaps
+                .iter()
+                .any(|gap| gap == "session_instance_destroyed")
+            {
+                record.status.gaps.push("session_instance_destroyed".into());
+            }
+        } else if !matches!(
             record.status.state,
             SessionPolicyState::Revoked | SessionPolicyState::Blocked
-        ) && now >= record.deadline
+        ) && record.deadline.is_some_and(|deadline| now >= deadline)
         {
             record.status.state = SessionPolicyState::Expired;
             record.status.policy_committed = false;

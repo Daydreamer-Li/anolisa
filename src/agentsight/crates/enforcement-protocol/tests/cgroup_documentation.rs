@@ -123,6 +123,15 @@ fn documented_session_requests_decode_as_real_wire_types() {
         request.validate().unwrap();
         match request.operation {
             CgroupOperation::Session(SessionOperation::Apply(policy)) => {
+                if keys.is_empty() {
+                    assert_eq!(policy.lifetime, SessionLifetime::Instance);
+                    assert!(policy.valid_until_ms.is_none());
+                    assert!(policy.file_protection_policy.is_some());
+                } else {
+                    assert_eq!(policy.lifetime, SessionLifetime::Deadline);
+                    assert!(policy.valid_until_ms.is_some());
+                    assert!(policy.file_protection_policy.is_none());
+                }
                 keys.push(policy.session_key.0);
             }
             CgroupOperation::Session(SessionOperation::GetCapabilities) => {}

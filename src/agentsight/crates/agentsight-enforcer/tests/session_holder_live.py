@@ -35,6 +35,13 @@ def run(harness_binary, enforcer_binary):
         (view / name / 'file').write_text(name)
     (view / 'control').write_text('unrelated')
     (view / 'a' / 'baseline').write_text('baseline-only')
+    for relative in ('limited/blocked', 'limited/name', 'limited/pass/allowed', 'limited/pass/pinned',
+                     'limited/still/blocked', 'limited/named-directory/child'):
+        path = view / 'a' / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(relative)
+        path.chmod(0o666)
+        path.parent.chmod(0o777)
     target = dict(kernel_boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                   hierarchy='v1_memory', cgroup_id=str(group.stat().st_ino), root_level=2,
                   additional_attributes={'kubernetes': {'pod_uid': root.name[3:],
@@ -104,7 +111,7 @@ def run(harness_binary, enforcer_binary):
         sender, launcher = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         try:
             actor = subprocess.Popen(['unshare', '--pid', '--fork', '--mount-proc', '--kill-child', sys.executable,
-                                      str(Path(__file__).with_name('session_native_live.py')), '--restricted-actor', str(group), str(sockets)], stdout=subprocess.PIPE, stderr=log, text=True)
+                                      str(Path(__file__).with_name('session_native_live.py')), '--restricted-child', str(group), str(sockets)], stdout=subprocess.PIPE, stderr=log, text=True)
             metadata = json.loads(actor.stdout.readline())
             restrictions = metadata['restrictions']
             check('agent_is_unprivileged', restrictions['uid'] != 0 and not any(restrictions['caps'].values()))
@@ -235,13 +242,84 @@ def run(harness_binary, enforcer_binary):
             session('revoke', dict(authorization_id=policy['authorization_id'], expected_version=1),
                     expected_error='generation_conflict')
             check('stale_revoke_does_not_remove_restored_access', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
-            session('revoke', dict(authorization_id=policy['authorization_id'], expected_version=3))
-            session('apply', {**restored, 'expected_version': 3, 'security_version': 4},
+            restrictions = dict(version=1, topology_mode='static_at_apply', targets=[
+                dict(path='/a/limited', kind='directory_tree',
+                     protections=dict(read=True, ordinary_write=False, delete=False), exclusions=[
+                         dict(path='/a/limited/name', kind='exact_entry'),
+                         dict(path='/a/limited/named-directory', kind='exact_entry'),
+                         dict(path='/a/limited/pass', kind='directory_subtree'),
+                         dict(path='/a/limited/still', kind='directory_subtree')]),
+                dict(path='/a/limited/still', kind='directory_tree', exclusions=[],
+                     protections=dict(read=True, ordinary_write=False, delete=False)),
+                dict(path='/a/limited/pass/pinned', kind='exact_file', exclusions=[],
+                     protections=dict(read=True, ordinary_write=True, delete=True)),
+            ])
+            restricted = {**restored, 'expected_version': 3, 'security_version': 4,
+                          'grants': [dict(path='/a', permissions=7)], 'file_protection_policy': restrictions}
+            check('restrictions_committed', session('apply', restricted)['coverage_ready'])
+            for relative, allowed in [('limited/blocked', False), ('limited/name', True),
+                                      ('limited/pass/allowed', True), ('limited/pass/pinned', False),
+                                      ('limited/still/blocked', False), ('limited/named-directory/child', False),
+                                      ('baseline', False), ('file', True)]:
+                outcome = control(peer, 'read', path=str(view / 'a' / relative))
+                check('restriction_' + relative, 'value' in outcome if allowed else outcome.get('errno') == errno.EPERM)
+            check('restrictions_do_not_grant_other_session_path',
+                  control(peer, 'read', path=str(view / 'b/file')).get('errno') == errno.EPERM)
+            pinned = str(view / 'a/limited/pass/pinned')
+            for action in ('write', 'unlink'):
+                check('exact_file_denies_' + action, control(peer, action, path=pinned).get('errno') == errno.EPERM)
+            open_path = str(view / 'a/limited/pass/allowed')
+            check('tree_exclusion_keeps_ordinary_write', control(peer, 'write', path=open_path) == {})
+            check('restricted_file_cannot_move_into_exception', control(peer, 'rename',
+                  path=str(view / 'a/limited/blocked'), destination=str(view / 'a/limited/pass/moved')).get('errno') == errno.EPERM)
+            check('unrestricted_move_still_works', control(peer, 'rename',
+                  path=open_path, destination=str(view / 'a/limited/pass/renamed')) == {})
+            outside = {**restricted, 'session_key': 'invalid', 'authorization_id': str(uuid.uuid4()),
+                       'expected_version': 0, 'security_version': 1, 'file_protection_policy': {
+                           **restrictions, 'targets': [{**restrictions['targets'][2], 'path': '/control'}]}}
+            session('apply', outside, expected_error='unsupported_policy')
+            session('revoke', dict(authorization_id=outside['authorization_id'], expected_version=1))
+            session('revoke', dict(authorization_id=policy['authorization_id'], expected_version=4))
+            session('apply', {**restricted, 'expected_version': 4, 'security_version': 5},
                     expected_error='binding_conflict')
             check('revoked_access_denied', control(peer, 'read', path=str(view / 'a/file')).get('errno') == errno.EPERM)
             control(peer, 'mark', session_key='b')
             check('revoking_a_does_not_affect_b', control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
-            session('revoke', dict(authorization_id=policy_b['authorization_id'], expected_version=1))
+            long_lived = {**policy_b, 'expected_version': 1, 'security_version': 2, 'lifetime': 'instance'}
+            del long_lived['valid_until_ms']
+            indefinitely = session('apply', long_lived)
+            check('instance_lifetime_ready', indefinitely['coverage_ready'] and indefinitely['deadline_ns'] is None)
+            b_path = str(view / 'b/file')
+            peer.send(json.dumps(dict(action='lifetime_probe', path=b_path)).encode())
+            payload, ancillary, flags, _ = peer.recvmsg(4096, socket.CMSG_SPACE(4), socket.MSG_CMSG_CLOEXEC)
+            assert payload == b'{}' and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+            level, kind, fd = ancillary[0]
+            assert (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+            with socket.socket(fileno=struct.unpack('i', fd)[0]) as probe:
+                probe.settimeout(5)
+                probe.send(b'read')
+                check('descendant_allowed_while_runtime_alive', json.loads(probe.recv(4096)).get('value') == 'b')
+                control(peer, 'exit_leader', session_key='b', path=b_path)
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    if any(line.startswith('State:') and line.split()[1] == 'Z'
+                           for line in Path(f'/proc/{pid}/status').read_text().splitlines()):
+                        break
+                    time.sleep(0.01)
+                else:
+                    raise AssertionError('runtime leader did not exit')
+                peer.send(b'read')
+                check('worker_authorized_after_leader_exit', json.loads(peer.recv(4096)).get('value') == 'b')
+                peer.send(b'exit')
+                while Path(f'/proc/{pid}').exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                check('runtime_last_thread_exited', not Path(f'/proc/{pid}').exists())
+                probe.send(b'read')
+                check('surviving_descendant_denied_after_runtime_exit', json.loads(probe.recv(4096)).get('errno') == errno.EPERM)
+            ended = session('get', dict(authorization_id=policy_b['authorization_id']))
+            check('destroyed_instance_is_terminal', ended['state'] == 'revoked'
+                  and 'session_instance_destroyed' in ended['gaps'] and not ended['coverage_ready'])
+            session('apply', long_lived, expected_error='target_stale')
             request(dict(command='detach_cgroup_file_policy', params={key: baseline[key] for key in ('binding_id',)} |
                          dict(registration_id=registered['registration_id'], expected_generation=baseline['generation'])))
             request(dict(command='release_cgroup_target', params=dict(registration_id=registered['registration_id'])))

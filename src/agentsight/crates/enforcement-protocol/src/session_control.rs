@@ -56,6 +56,23 @@ pub struct SessionFileGrant {
     pub permissions: u32,
 }
 
+/// 会话授权的有效期模式；漏填截止时间不能升级为长期授权。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLifetime {
+    /// 有限期限。
+    #[default]
+    Deadline,
+    /// 实例最后一个线程退出时失效。
+    Instance,
+}
+
+impl SessionLifetime {
+    fn is_deadline(&self) -> bool {
+        *self == Self::Deadline
+    }
+}
+
 /// 单会话独立更新；容器 Binding 不参与会话 CAS。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,8 +87,15 @@ pub struct SessionPolicyRequest {
     pub expected_version: u64,
     /// 单调递增的安全版本，不使用任意 policy_revision 字符串比较。
     pub security_version: u64,
-    /// Unix 毫秒绝对期限；执行端换算后独立判定，不因重试续期。
-    pub valid_until_ms: u64,
+    /// 期限模式；默认仍要求显式截止时间。
+    #[serde(default, skip_serializing_if = "SessionLifetime::is_deadline")]
+    pub lifetime: SessionLifetime,
+    /// 有限期限的绝对 Unix 毫秒；随实例有效时省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<u64>,
+    /// 仅收紧授权的附加文件策略，不改变默认拒绝。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_protection_policy: Option<crate::FileProtectionPolicy>,
     /// 当前只接受显式 file_syscalls；不自动降级 full。
     pub coverage_mode: CgroupCoverageMode,
     /// 授权范围。空集合表示该会话没有任何受管目录权限。
@@ -82,9 +106,20 @@ impl SessionPolicyRequest {
     pub fn validate(&self) -> Result<(), CgroupControlError> {
         ids(&[self.instance_id, self.authorization_id])?;
         self.session_key.validate()?;
+        match (self.lifetime, self.valid_until_ms) {
+            (SessionLifetime::Deadline, Some(until)) if until > 0 => {}
+            (SessionLifetime::Instance, None) => {}
+            _ => {
+                return Err(invalid(
+                    "deadline lifetime requires a positive deadline; instance lifetime forbids one",
+                ));
+            }
+        }
+        if let Some(policy) = &self.file_protection_policy {
+            crate::cgroup_control::validate_file_policy(policy)?;
+        }
         if self.security_version == 0
             || self.security_version <= self.expected_version
-            || self.valid_until_ms == 0
             || self.coverage_mode != CgroupCoverageMode::FileSyscalls
             || self.grants.len() > 64
         {
@@ -228,7 +263,7 @@ pub struct SessionPolicyStatus {
     /// 原样返回请求，调用方可直接核对授权内容。
     pub request: SessionPolicyRequest,
     /// 执行端固定截止时间，不在重试时延长。
-    pub deadline_ns: String,
+    pub deadline_ns: Option<String>,
     /// 最新真实阶段。
     pub state: SessionPolicyState,
     /// 规则已提交，不代表载体交付或覆盖完整。

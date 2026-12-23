@@ -38,7 +38,7 @@ Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独�
 | --- | --- | --- |
 | `get_capabilities` | 省略 | `capabilities`：`carrier_abi`、`file_syscalls`、`shell_inheritance`、`gaps` |
 | `register_instance` | `registration_id`、`instance_key` | `instance`：`instance_id`、`registration_id`、`instance_key`、`carrier_abi`、`coverage_ready` |
-| `apply` | 见下表 | `policy`：原始 `request`、`deadline_ns`（十进制字符串）、`state`、`policy_committed`、`coverage_ready`、`gaps` |
+| `apply` | 见下表 | `policy`：`request`、`deadline_ns`（有限期限为十进制字符串，随实例有效为 `null`）、`state`、`policy_committed`、`coverage_ready`、`gaps` |
 | `get` | `authorization_id` | `policy` |
 | `list` | `instance_id` | `policies`：实例记录，包括终态 |
 | `revoke` | `authorization_id`、`expected_version` | `policy`：Sight 从授权记录找实例，成功时 `state=revoked` |
@@ -50,7 +50,9 @@ Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独�
 | `session_key` | 全新会话生命周期使用的唯一键，AW 与 SecCore 使用相同的 UTF-8 原值。拒绝纯空白、控制字符或超过 256 字节的值。 |
 | `authorization_id` | 同一实例、同一会话键的稳定非零 UUID。撤销后不能重用键或授权 ID；同名重建用新键和新授权 ID。 |
 | `expected_version`、`security_version` | 非负整数；首次期望版本为 0，新版本必须大于期望版本；更新的期望值匹配最后一次对账的版本。 |
-| `valid_until_ms`、`coverage_mode` | Unix 毫秒绝对期限；当前只接受显式 `file_syscalls`。重试不延长期限。 |
+| `lifetime`、`valid_until_ms` | 默认 `lifetime=deadline`，须传未来的 Unix 毫秒绝对期限；只有显式 `lifetime=instance` 才可省略期限，且不能同时传截止时间。相同请求重试不续期。 |
+| `coverage_mode` | 只接受显式 `file_syscalls`，不自动降级 `full`。 |
+| `file_protection_policy` | 可选，复用容器的 `version`、`topology_mode`、`targets` 结构，按会话额外禁止读、普通写或删除。`exact_file` 定位已核验的文件对象，`directory_tree` 支持下面说明的例外。省略表示没有附加禁止规则，不改变 `grants` 的默认拒绝。 |
 | `grants` | 最多 64 项 `{path,permissions}`，路径是已纳管范围内、真实业务视图中的目录。`1` 读、`2` 普通写/创建、`4` 删除/改名，按位组合。空列表不给受管目录权限。通过会话检查也不能覆盖容器基线拒绝。 |
 
 SecCore 不需要计算授权摘要；Sight 返回完整 `request` 供对账。重试须携带同一份请求。同一版本的授权内容发生变化时，Sight 拒绝覆盖。控制 socket 仅对可信控制端开放，授权 ID 不用于鉴权。
@@ -62,7 +64,7 @@ SecCore 不需要计算授权摘要；Sight 返回完整 `request` 供对账。�
    启动器确认接收 Map 后，由 Runtime 访问允许的非私有文件，供内核观察实例；用同一组参数重试 `register_instance`，等实例的 `coverage_ready=true`。Sight 下发会话授权前会复核父登记；父登记已释放或目标已换代时拒绝。
 2. SecCore 为 A、B 分别发送下列两条请求。示例假设 `/workspaces/a` 和 `/workspaces/b` 均已在可信实例配置中纳管，目录与实例 ID 都是示例值。发送时每条请求压成一行并以换行结束；示例的固定期限不是部署建议。
 
-A：在纳管范围内只允许读写 `/workspaces/a`（仍须通过容器基线）。
+A：授权随实例有效，可读写 `/workspaces/a`，但禁止读 `/workspaces/a/private.txt`，且仍须通过容器基线。
 
 ```json
 {
@@ -75,9 +77,19 @@ A：在纳管范围内只允许读写 `/workspaces/a`（仍须通过容器基线
       "authorization_id": "00000000-0000-4000-8000-000000000011",
       "expected_version": 0,
       "security_version": 1,
-      "valid_until_ms": 1893456000000,
+      "lifetime": "instance",
       "coverage_mode": "file_syscalls",
-      "grants": [{"path": "/workspaces/a", "permissions": 3}]
+      "grants": [{"path": "/workspaces/a", "permissions": 3}],
+      "file_protection_policy": {
+        "version": 1,
+        "topology_mode": "static_at_apply",
+        "targets": [{
+          "path": "/workspaces/a/private.txt",
+          "kind": "exact_file",
+          "protections": {"read": true, "ordinary_write": false, "delete": false},
+          "exclusions": []
+        }]
+      }
     }
   }}}}
 }
@@ -118,10 +130,13 @@ B：在纳管范围内只允许读写 `/workspaces/b`（仍须通过容器基线
 | 问题 | 首版约定 |
 | --- | --- |
 | 能否复用现有 Apply / Detach？ | 复用同一个 UDS、鉴权和按版本核对的做法。容器继续走 `apply_cgroup_file_policy` / `detach_cgroup_file_policy`，每个根仅一份活动 Binding；会话继续走 `session.apply` / `session.revoke`，不会替换容器 Binding，也不会影响其他会话。SecCore 可以在客户端统一封装，按对象类型分发。容器策略在新版本准备失败时保留旧策略；会话更新一旦使旧授权失效，后续安装失败也不会恢复旧权限。 |
-| 能否复用现有文件策略？ | 复用 Sight 的文件视图、路径和对象核验。现有容器策略的 `protections` 是禁止项；会话的 `grants` 是纳管目录里的允许项，未授予的操作默认拒绝。首版可声明整个目录只读、可写或可删除，不支持按会话声明单文件规则、子目录例外或显式拒绝。对所有会话相同的限制由容器基线表达，且基线拒绝优先。仅某个会话需要的单文件或例外规则不能用容器策略模拟，请 SecCore 提供业务案例后再决定是否扩展。 |
+| 能否复用现有文件策略？ | 可以复用规则结构、路径和对象核验。`grants` 是授权上限；`file_protection_policy` 只追加禁止。Linux 自身权限、容器基线或会话 `grants` 任一不允许都拒绝。附加规则可逐会话配置，不能放宽容器基线。 |
+| 如何让授权随实例有效？ | 显式传 `lifetime: instance`，不传截止时间。主动撤销与最后一个 Runtime 线程退出都会使授权失效，包括仍存活的后代。查询已销毁实例的授权返回 `revoked` 和 `session_instance_destroyed`，不接受重新授权；新实例须重新登记。未知状态不能当作已销毁。 |
 | 清空后能否重新下发？ | **能清空后恢复，不能终止后复活。** 临时收权用同一 `authorization_id` 提交更高版本的 `grants: []`；原目录仍纳管，只是该会话没有权限。之后使用当前版本作为 `expected_version`，提交更高版本的完整授权，无需换表或重新标记。会话结束用 `session.revoke`，这是终态；同名重建必须使用新 `session_key` 和新授权 ID。 |
 
-以 A 已生效的版本 1 为例：发送 `expected_version=1`、`security_version=2`、`grants: []` 清空权限；再发送 `expected_version=2`、`security_version=3` 和完整的 `grants` 恢复，使用仍有效的期限。空授权也可以返回 `enforced`，表示已成功执行空授权，而不是已有文件访问权限。
+目录例外仅抵消所属的 `directory_tree` 规则：`exact_entry` 匹配指定父目录中的名字，不放行该目录名下的后代；`directory_subtree` 匹配已核验的目录及其后代。其他规则的拒绝仍有效。目标和例外都必须在可信文件视图的已纳管目录内；不能跨挂载、跟随符号链接或跳过无法解析的规则。为避免移动对象改变判权结果，受影响的改名可能被拒绝，即使规则只禁止读。规则和授权共享同一版本及容量预算。
+
+以 A 已生效的版本 1 为例：发送 `expected_version=1`、`security_version=2`、`grants: []` 清空权限；再发送 `expected_version=2`、`security_version=3` 和完整的 `grants` 恢复。需继续保留的附加限制也要一并发送。空授权可以返回 `enforced`，表示空授权已生效，而不是具有文件访问权限。
 
 恢复同一个 `session_key` 时，仍携带该键的排队任务和派生进程也会按新授权判权。请 AgentCore / Runtime 确认这一点；如果旧任务不能恢复，应用 `revoke` 并为新会话分配新键。清空或终止不表示可回收记录、撤销已获准的在途操作或清除已读数据。
 
@@ -166,7 +181,7 @@ python3.11 crates/agentsight-enforcer/tests/session_holder_live.py "$CARGO_TARGE
 
 ## 已验证与请评估的边界
 
-- **已本地验证**：Linux 5.10 x86_64 / cgroup v1。在 Sight 持有进程不挂载 cgroupfs、模拟 Agent 为非 root 且 `bpf()` 被 seccomp 拒绝时，holder 夹具通过实际控制 socket 验证了目标登记、FD 交付、共享映射写标、A/B 同线程切换、容器基线优先、worker 更换后持续执行和审计、清空 A 权限时 B 不受影响、用更高版本恢复 A、拒绝迟到的撤销请求、真正撤销后拒绝重授，以及父登记释放后拒绝新下发。另用内核组件夹具回归独立 PID 命名空间同号线程、线程池、Shell 后代、漏标/半写与到期。
+- **已本地验证**：Linux 5.10 x86_64 / cgroup v1。在 Sight 持有进程不挂载 cgroupfs、模拟 Agent 为非 root 且 `bpf()` 被 seccomp 拒绝时，holder 夹具通过实际控制 socket 验证了目标登记、FD 交付、共享映射写标、A/B 同线程切换、容器基线优先、worker 更换后持续执行和审计、清空 A 权限时 B 不受影响、用更高版本恢复 A、拒绝迟到的撤销请求、真正撤销后拒绝重授，以及父登记释放后拒绝新下发。本地还验证了精确文件的读、写、删除拒绝，目录例外不覆盖其他规则，受限制的文件不能通过改名移入例外子树；主线程先退出时其他线程仍可访问，最后一个线程退出后仍存活的后代失权，随后允许解除父范围。另用内核组件夹具回归同号线程、线程池、Shell 后代、漏标/半写及有限期限到期。
 - **请 AW 和平台确认**：由可信派发侧生成不复用的 `session_key`，AW 按 ABI v3 在实际 I/O 线程使用原值打标。确认首次初始化、线程池、异步任务和异常清理的接入点，以及启动器 FD 交付和首个任务的就绪通知。
 - **请 SecCore 评估**：实例获取、授权 ID、版本和撤权对账。尤其确认：已纳管私有目录缺少有效标记就拒绝，不落回宽松基线；不纳管的路径仍走容器基线。后台初始化和显式共享目录需要单独确认授权范围。受管目录配置固定，不自动热接入新 Runtime 证明，不承诺无限历史或自动回收。
 - **尚未验证或不在本阶段**：真实 AW/SecCore 产品链路、目标 ACS 文件钩子生效、全部异步/外部服务、完整已有 mmap 防护、整个 holder/sidecar 退出恢复。旧 FD 可写不等于新执行器仍读该表；holder 丢失后需由平台先停止受影响任务，重新登记和交付再开放。本方案信任 Runtime 和 AW，不防御同进程任意代码篡改线程表，也不保证同进程共享内存或已读数据隔离。生产开关保持关闭，直到真实联调验收。

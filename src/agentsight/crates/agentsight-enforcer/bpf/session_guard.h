@@ -7,6 +7,7 @@
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 #define EPERM 1
+#define SESSION_MOVE 8U
 struct session_root { __u64 id; __u32 level, hierarchy; };
 struct instance_key { __u64 start; __u32 tgid, pad; };
 struct instance_value { __u32 instance, domain; __u64 pidns; __u32 level, pad; };
@@ -18,17 +19,26 @@ struct { __uint(type, BPF_MAP_TYPE_HASH_OF_MAPS); __uint(max_entries, 64); __typ
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 8); __type(key, __u32); __type(value, struct session_root); } session_roots SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 64); __type(key, struct instance_key); __type(value, struct instance_value); } runtime_instances SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 64); __type(key, __u32); __type(value, __u64); } observed_instances SEC(".maps");
+// 索引不复用；不确定与已销毁分别记录，失败不能覆盖确切终态。
+struct runtime_lifecycle { __u32 state, uncertain; };
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 65); __type(key, __u32); __type(value, struct runtime_lifecycle); } instance_lifecycle SEC(".maps");
 struct task_key { __u64 task, start; };
 struct session_tag { __u8 identity[32]; __u32 instance, domain, valid, source; };
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(map_flags, BPF_F_NO_PREALLOC); __uint(max_entries, 4096); __type(key, struct task_key); __type(value, struct session_tag); } inherited_sessions SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(map_flags, BPF_F_NO_PREALLOC); __uint(max_entries, 4096); __type(key, __u64); __type(value, struct session_tag); } pending_exec SEC(".maps");
 struct authorization_key { __u8 identity[32]; __u32 instance, pad; };
-struct authorization_value { __u64 version, deadline; __u32 active, pad; };
+struct authorization_value { __u64 version, deadline; __u32 active, restricted; __u64 tree_read, tree_write, tree_delete; };
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(map_flags, BPF_F_NO_PREALLOC); __uint(max_entries, 256); __type(key, struct authorization_key); __type(value, struct authorization_value); } session_active SEC(".maps");
 struct scope_key { __u64 ino; __u32 dev, generation, domain, pad; };
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(map_flags, BPF_F_NO_PREALLOC); __uint(max_entries, 4096); __type(key, struct scope_key); __type(value, __u32); } private_scopes SEC(".maps");
 struct grant_key { struct authorization_key authorization; __u64 version, ino; __u32 dev, generation; };
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(map_flags, BPF_F_NO_PREALLOC); __uint(max_entries, 4096); __type(key, struct grant_key); __type(value, __u32); } session_grants SEC(".maps");
+struct deny_rule { __u64 includes, excludes; __u32 exact, pad; };
+struct deny_name { struct grant_key parent; __u32 length; char name[256]; __u32 pad; };
+struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(map_flags, BPF_F_NO_PREALLOC); __uint(max_entries, 4096); __type(key, struct grant_key); __type(value, struct deny_rule); } session_denies SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(map_flags, BPF_F_NO_PREALLOC); __uint(max_entries, 4096); __type(key, struct deny_name); __type(value, __u64); } session_names SEC(".maps");
+// 非 sleepable 钩子使用每 CPU 的名称键，避免耗尽 BPF 栈。
+struct { __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct deny_name); } session_name_scratch SEC(".maps");
 struct session_audit { __u64 timestamp, pid_tgid, inode, version; __u8 identity[32]; __u32 instance, domain, operation, reason, source, pad; };
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 16384); } session_events SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } session_errors SEC(".maps");
@@ -140,18 +150,74 @@ static __always_inline int session_denied(struct session_tag tag, __u32 operatio
     bpf_ringbuf_submit(event, 0);
     return -EPERM;
 }
+static __always_inline bool restriction_object(struct grant_key *key, struct dentry *entry)
+{
+    struct inode *inode = entry ? BPF_CORE_READ(entry, d_inode) : NULL;
+    return inode && !BPF_CORE_READ_INTO(&key->ino, inode, i_ino)
+        && !BPF_CORE_READ_INTO(&key->dev, inode, i_sb, s_dev)
+        && !BPF_CORE_READ_INTO(&key->generation, inode, i_generation);
+}
+
+static __always_inline __u64 session_name_exclusion(struct dentry *entry, const struct grant_key *policy)
+{
+    __u32 zero = 0;
+    struct deny_name *name = bpf_map_lookup_elem(&session_name_scratch, &zero);
+    if (!name) return 0;
+    __builtin_memset(name, 0, sizeof(*name));
+    name->parent.authorization = policy->authorization;
+    name->parent.version = policy->version;
+    if (!restriction_object(&name->parent, BPF_CORE_READ(entry, d_parent))) return 0;
+    __u32 length = BPF_CORE_READ(entry, d_name.len);
+    const unsigned char *text = BPF_CORE_READ(entry, d_name.name);
+    if (!text || !length || length > 255) return 0;
+    name->length = length;
+    if (bpf_probe_read_kernel(name->name, length, text)) return 0;
+    __u64 *excluded = bpf_map_lookup_elem(&session_names, name);
+    return excluded ? *excluded : 0;
+}
+
+static __noinline bool session_restricted(struct dentry *entry, struct grant_key *key,
+                                           __u32 operation, __u64 requested)
+{
+    __u64 excluded = requested ? session_name_exclusion(entry, key) : 0;
+    if (!BPF_CORE_READ(entry, d_inode)) entry = BPF_CORE_READ(entry, d_parent);
+#pragma clang loop unroll(disable)
+    for (int depth = 0; depth < 64; depth++) {
+        if (!restriction_object(key, entry)) return true;
+        struct deny_rule *deny = bpf_map_lookup_elem(&session_denies, key);
+        if (deny) {
+            if (!depth && (deny->exact & operation)) return true;
+            excluded |= deny->excludes;
+            if (deny->includes & requested & ~excluded) return true;
+        }
+        if (!requested) return false;
+        struct dentry *parent = BPF_CORE_READ(entry, d_parent);
+        if (!parent) return true;
+        if (parent == entry) return false;
+        entry = parent;
+    }
+    return true;
+}
+
 static __noinline int session_check(struct dentry *entry, __u32 operation, bool anchor)
 {
     struct task_struct *task = (void *)bpf_get_current_task();
     __u32 domain = session_domain(task);
     if (!domain || !operation || !entry) return 0;
+    __u32 restrict_op = (operation & SESSION_MOVE) ? 7 : operation;
+    operation &= 7;
+    struct dentry *original = entry;
     struct session_tag tag = task_session(task, domain);
     struct authorization_key auth_key = { .instance = tag.instance };
     __builtin_memcpy(auth_key.identity, tag.identity, 32);
     struct authorization_value *active = tag.valid ? bpf_map_lookup_elem(&session_active, &auth_key) : NULL;
     __u64 version = active ? active->version : 0;
     // 截止时间包含主机休眠，不能因暂停时钟而延长绝对授权期限。
-    bool authorized = active && active->active && active->deadline > bpf_ktime_get_boot_ns();
+    struct runtime_lifecycle *lifecycle = bpf_map_lookup_elem(&instance_lifecycle, &tag.instance);
+    bool authorized = active && active->active && lifecycle
+        && *(volatile __u32 *)&lifecycle->state == 1 && !*(volatile __u32 *)&lifecycle->uncertain
+        && (!active->deadline || active->deadline > bpf_ktime_get_boot_ns());
+    struct grant_key grant = { .authorization = auth_key, .version = version };
     __u32 allowed = 0;
     __u64 original_ino = 0;
 #pragma clang loop unroll(disable)
@@ -168,7 +234,7 @@ static __noinline int session_check(struct dentry *entry, __u32 operation, bool 
         if (!depth) original_ino = scope.ino;
         __u32 *boundary = bpf_map_lookup_elem(&private_scopes, &scope);
         if (authorized) {
-            struct grant_key grant = { .authorization = auth_key, .version = version, .ino = scope.ino, .dev = scope.dev, .generation = scope.generation };
+            grant.ino = scope.ino; grant.dev = scope.dev; grant.generation = scope.generation;
             __u32 *mask = bpf_map_lookup_elem(&session_grants, &grant);
             if (mask) allowed |= *mask & 7;
         }
@@ -177,7 +243,16 @@ static __noinline int session_check(struct dentry *entry, __u32 operation, bool 
             if (anchor) return session_denied(tag, operation, 6, original_ino, version);
             if (!tag.valid) return session_denied(tag, operation, 1, original_ino, version);
             if (!authorized) return session_denied(tag, operation, 2, original_ino, version);
-            return (allowed & operation) == operation ? 0 : session_denied(tag, operation, 3, original_ino, version);
+            if ((allowed & operation) != operation)
+                return session_denied(tag, operation, 3, original_ino, version);
+            if (active && active->restricted) {
+                __u64 requested = ((restrict_op & 1) ? active->tree_read : 0)
+                    | ((restrict_op & 2) ? active->tree_write : 0)
+                    | ((restrict_op & 4) ? active->tree_delete : 0);
+                if (session_restricted(original, &grant, restrict_op, requested))
+                    return session_denied(tag, operation, 3, original_ino, version);
+            }
+            return 0;
         }
         struct dentry *parent = BPF_CORE_READ(entry, d_parent);
         if (!parent) return session_denied(tag, operation, 5, original_ino, version);

@@ -132,6 +132,13 @@ impl NativeSessionKernel {
         value.extend(proof.pid_namespace_inode.to_ne_bytes());
         value.extend(proof.pid_namespace_level.to_ne_bytes());
         value.extend(0_u32.to_ne_bytes());
+        self.map("instance_lifecycle")?
+            .update(
+                &number.to_ne_bytes(),
+                &[1_u32.to_ne_bytes(), 0_u32.to_ne_bytes()].concat(),
+                MapFlags::ANY,
+            )
+            .map_err(kernel_error)?;
         self.map("runtime_instances")?
             .update(&instance_key, &value, MapFlags::NO_EXIST)
             .map_err(kernel_error)?;

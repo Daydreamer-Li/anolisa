@@ -92,8 +92,8 @@ pub enum GuardError {
 
 /// 已解析的精确文件句柄；由可信接入方在目标文件视图内打开。
 pub struct ExactFileProtection {
-    file: File,
-    mask: u32,
+    pub(crate) file: File,
+    pub(crate) mask: u32,
 }
 
 impl ExactFileProtection {

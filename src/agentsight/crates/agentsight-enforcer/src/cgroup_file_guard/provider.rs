@@ -8,7 +8,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path};
 
 use agentsight_enforcement_protocol::{
-    CgroupCoverageMode, CgroupPolicyRequest, FileProtectionExclusionKind, FileProtectionTargetKind,
+    CgroupCoverageMode, CgroupPolicyRequest, FileProtectionExclusionKind, FileProtectionPolicy,
+    FileProtectionTargetKind,
 };
 
 use super::{ExactFileProtection, GuardError};
@@ -86,6 +87,15 @@ impl RegisteredFileView {
         request
             .validate()
             .map_err(|_| GuardError::InvalidFile("invalid structured policy"))?;
+        self.resolve_policy(&request.file_protection_policy, request.coverage_mode, None)
+    }
+
+    pub(crate) fn resolve_policy(
+        &self,
+        policy: &FileProtectionPolicy,
+        coverage: CgroupCoverageMode,
+        object_budget: Option<usize>,
+    ) -> Result<ResolvedFilePolicy, GuardError> {
         let mut resolved = ResolvedFilePolicy {
             entries: Vec::new(),
             boundaries: Vec::new(),
@@ -94,7 +104,7 @@ impl RegisteredFileView {
             view_generation: self.generation,
             transaction_id: uuid::Uuid::new_v4(),
         };
-        for (index, target) in request.file_protection_policy.targets.iter().enumerate() {
+        for (index, target) in policy.targets.iter().enumerate() {
             validate_path(&target.path)?;
             let file = self.open(&target.path)?;
             let metadata = file.metadata()?;
@@ -110,6 +120,7 @@ impl RegisteredFileView {
                 resolved
                     .entries
                     .push(ExactFileProtection::new(file, target.protections)?);
+                resolved.check_budget(object_budget)?;
                 continue;
             }
             if !metadata.is_dir() {
@@ -147,7 +158,7 @@ impl RegisteredFileView {
                 dev,
                 &mut resolved,
                 &mut 0,
-                request.coverage_mode == CgroupCoverageMode::Full,
+                coverage == CgroupCoverageMode::Full,
             )?;
             for exclusion in &target.exclusions {
                 validate_path(&exclusion.path)?;
@@ -196,6 +207,7 @@ impl RegisteredFileView {
                 });
             }
             resolved.held.push(file);
+            resolved.check_budget(object_budget)?;
         }
         Ok(resolved)
     }
@@ -310,16 +322,25 @@ impl RegisteredFileView {
 
 /// 完整已解析数据，与请求代际一致；不是静态文件枚举的目录保护替代。
 pub struct ResolvedFilePolicy {
-    pub(super) entries: Vec<ExactFileProtection>,
-    pub(super) boundaries: Vec<TreeBoundary>,
-    pub(super) names: Vec<NameExclusion>,
-    pub(super) held: Vec<File>,
+    pub(crate) entries: Vec<ExactFileProtection>,
+    pub(crate) boundaries: Vec<TreeBoundary>,
+    pub(crate) names: Vec<NameExclusion>,
+    pub(crate) held: Vec<File>,
     pub(super) view_generation: u64,
     /// 对应独立引用托管事务；提交时与代际一并写入内核激活记录。
     pub transaction_id: uuid::Uuid,
 }
 
 impl ResolvedFilePolicy {
+    fn check_budget(&self, budget: Option<usize>) -> Result<(), GuardError> {
+        if budget.is_some_and(|limit| {
+            self.entries.len() + self.boundaries.len() + self.names.len() + self.held.len() > limit
+        }) {
+            return Err(GuardError::Capacity("retained policy objects"));
+        }
+        Ok(())
+    }
+
     /// 准备代际的真实文件引用；内核提交前由独立受信持有者确认接管。
     pub fn object_references(&self) -> Result<Vec<File>, GuardError> {
         let mut files = Vec::new();
@@ -339,13 +360,13 @@ impl ResolvedFilePolicy {
     }
 }
 
-pub(super) struct NameExclusion {
+pub(crate) struct NameExclusion {
     pub parent: File,
     pub name: Vec<u8>,
     pub target: u32,
 }
 
-pub(super) struct TreeBoundary {
+pub(crate) struct TreeBoundary {
     pub file: File,
     pub target: u32,
     pub mask: u32,

@@ -4,9 +4,10 @@ use crate::cgroup_file_guard::{FileObjectIdentity, RegisteredFileView, inspect_f
 use crate::session_control::{SessionKernel, failure};
 use agentsight_enforcement_protocol::*;
 use libbpf_rs::{Link, MapFlags, MapHandle, ObjectBuilder};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd};
+use std::path::Path;
 use uuid::Uuid;
 
 mod audit;
@@ -103,11 +104,14 @@ impl NativeSessionKernel {
             ("session_roots", 4, 16),
             ("runtime_instances", 16, 24),
             ("observed_instances", 4, 8),
+            ("instance_lifecycle", 4, 8),
             ("inherited_sessions", 16, 48),
             ("pending_exec", 8, 48),
-            ("session_active", 40, 24),
+            ("session_active", 40, 48),
             ("private_scopes", 24, 4),
             ("session_grants", 64, 4),
+            ("session_denies", 64, 24),
+            ("session_names", 328, 8),
             ("session_errors", 4, 8),
             ("session_events", 0, 0),
         ] {
@@ -285,6 +289,22 @@ impl NativeSessionKernel {
             .ok_or_else(|| failure("internal_error", "session error counter absent"))?;
         word64(&data)
     }
+    fn lifecycle(&self, id: Uuid) -> Option<u32> {
+        let instance = self.instances.get(&id)?;
+        let raw = self
+            .map("instance_lifecycle")
+            .ok()?
+            .lookup(&instance.number.to_ne_bytes(), MapFlags::ANY)
+            .ok()??;
+        let state = u32::from_ne_bytes(raw.get(..4)?.try_into().ok()?);
+        let uncertain = u32::from_ne_bytes(raw.get(4..8)?.try_into().ok()?);
+        match (state, uncertain) {
+            (2, _) => Some(2),
+            (1, 0) => Some(1),
+            _ => None,
+        }
+    }
+
     fn key(&self, request: &SessionPolicyRequest) -> Result<Vec<u8>, RemoteError> {
         let instance = self
             .instances
@@ -368,8 +388,11 @@ impl SessionKernel for NativeSessionKernel {
     ) -> Result<SessionInstanceStatus, RemoteError> {
         self.register_instance(registration_id, key)
     }
+    fn instance_destroyed(&self, id: Uuid) -> bool {
+        self.lifecycle(id) == Some(2)
+    }
     fn instance_ready(&self, id: Uuid) -> bool {
-        if self.error_count() != Ok(0) {
+        if self.error_count() != Ok(0) || self.lifecycle(id) != Some(1) {
             return false;
         }
         let Some(instance) = self.instances.get(&id) else {
@@ -392,7 +415,7 @@ impl SessionKernel for NativeSessionKernel {
         let key = self.key(request)?;
         let mut value = request.security_version.to_ne_bytes().to_vec();
         value.extend(0_u64.to_ne_bytes());
-        value.extend([0; 8]);
+        value.resize(48, 0);
         self.map("session_active")?
             .update(&key, &value, MapFlags::ANY)
             .map_err(kernel_error)
@@ -400,7 +423,7 @@ impl SessionKernel for NativeSessionKernel {
     fn install(
         &mut self,
         request: &SessionPolicyRequest,
-        deadline: u64,
+        deadline: Option<u64>,
     ) -> Result<(), RemoteError> {
         let instance = self
             .instances
@@ -430,34 +453,145 @@ impl SessionKernel for NativeSessionKernel {
                     .map_err(kernel_error)?,
             );
         }
-        if self.retained_rules + files.len() > 4096 || self.retained_files + files.len() > 4096 {
+        let identity_list =
+            inspect_file_objects(&files.iter().collect::<Vec<_>>()).map_err(kernel_error)?;
+        let auth = self.key(request)?;
+        let mut prefix = auth.clone();
+        prefix.extend(request.security_version.to_ne_bytes());
+        let mut masks = [0_u64; 3];
+        let mut denied = BTreeMap::<Vec<u8>, (u64, u64, u32)>::new();
+        let mut names = BTreeMap::<Vec<u8>, u64>::new();
+        if let Some(policy) = &request.file_protection_policy {
+            for path in policy.targets.iter().flat_map(|target| {
+                std::iter::once(&target.path).chain(target.exclusions.iter().map(|item| &item.path))
+            }) {
+                if !instance
+                    .proof
+                    .managed_directories
+                    .iter()
+                    .any(|root| Path::new(path).starts_with(root))
+                {
+                    return Err(failure(
+                        "unsupported_policy",
+                        "restriction outside declared managed directories",
+                    ));
+                }
+            }
+            let resolved = target
+                .view
+                .resolve_policy(
+                    policy,
+                    request.coverage_mode,
+                    Some(4096_usize.saturating_sub(self.retained_files + files.len())),
+                )
+                .map_err(kernel_error)?;
+            let refs = resolved
+                .entries
+                .iter()
+                .map(|rule| &rule.file)
+                .chain(resolved.boundaries.iter().map(|rule| &rule.file))
+                .chain(resolved.names.iter().map(|rule| &rule.parent))
+                .collect::<Vec<_>>();
+            if self.retained_files + files.len() + refs.len() + resolved.held.len() > 4096 {
+                return Err(failure(
+                    "capacity_exceeded",
+                    "retained session restriction objects",
+                ));
+            }
+            let mut objects = inspect_file_objects(&refs)
+                .map_err(kernel_error)?
+                .into_iter();
+            let exact_count = resolved.entries.len();
+            for (rule, object) in resolved
+                .entries
+                .into_iter()
+                .zip(objects.by_ref().take(exact_count))
+            {
+                denied
+                    .entry([prefix.clone(), object_key(object)].concat())
+                    .or_default()
+                    .2 |= rule.mask;
+                files.push(rule.file);
+            }
+            let boundary_count = resolved.boundaries.len();
+            for (rule, object) in resolved
+                .boundaries
+                .into_iter()
+                .zip(objects.by_ref().take(boundary_count))
+            {
+                let bit = 1_u64 << rule.target;
+                if rule.exclusion || rule.mask & 7 != 0 {
+                    let entry = denied
+                        .entry([prefix.clone(), object_key(object)].concat())
+                        .or_default();
+                    if rule.exclusion {
+                        entry.1 |= bit;
+                    } else {
+                        entry.0 |= bit;
+                        for (index, mask) in masks.iter_mut().enumerate() {
+                            if rule.mask & (1 << index) != 0 {
+                                *mask |= bit;
+                            }
+                        }
+                    }
+                }
+                files.push(rule.file);
+            }
+            for (rule, object) in resolved.names.into_iter().zip(objects) {
+                let mut key = [prefix.clone(), object_key(object)].concat();
+                key.extend((rule.name.len() as u32).to_ne_bytes());
+                key.extend(rule.name);
+                key.resize(328, 0);
+                *names.entry(key).or_default() |= 1_u64 << rule.target;
+                files.push(rule.parent);
+            }
+            files.extend(resolved.held);
+        }
+        if self.retained_rules + identity_list.len() + denied.len() + names.len() > 4096
+            || self.retained_files + files.len() > 4096
+        {
             return Err(failure(
                 "capacity_exceeded",
                 "retained session rules or objects",
             ));
-        }
-        let identities =
-            inspect_file_objects(&files.iter().collect::<Vec<_>>()).map_err(kernel_error)?;
-        let auth = self.key(request)?;
-        for (identity, grant) in identities.into_iter().zip(&request.grants) {
-            let mut key = auth.clone();
-            key.extend(request.security_version.to_ne_bytes());
-            key.extend(object_key(identity));
-            self.map("session_grants")?
-                .update(&key, &grant.permissions.to_ne_bytes(), MapFlags::ANY)
-                .map_err(kernel_error)?;
-            self.retained_rules += 1;
         }
         let instance = self
             .instances
             .get_mut(&request.instance_id)
             .ok_or_else(|| failure("not_found", "unknown instance"))?;
         self.retained_files += files.len();
+        // 先保留真实引用；写入部分规则后失败也不能释放其对象。
         instance.held.extend(files);
+        for (identity, grant) in identity_list.into_iter().zip(&request.grants) {
+            let key = [prefix.clone(), object_key(identity)].concat();
+            self.map("session_grants")?
+                .update(&key, &grant.permissions.to_ne_bytes(), MapFlags::ANY)
+                .map_err(kernel_error)?;
+            self.retained_rules += 1;
+        }
+        for (key, (includes, excludes, exact)) in denied {
+            let mut value = includes.to_ne_bytes().to_vec();
+            value.extend(excludes.to_ne_bytes());
+            value.extend(exact.to_ne_bytes());
+            value.extend(0_u32.to_ne_bytes());
+            self.map("session_denies")?
+                .update(&key, &value, MapFlags::ANY)
+                .map_err(kernel_error)?;
+            self.retained_rules += 1;
+        }
+        for (key, bits) in names {
+            self.map("session_names")?
+                .update(&key, &bits.to_ne_bytes(), MapFlags::ANY)
+                .map_err(kernel_error)?;
+            self.retained_rules += 1;
+        }
         let mut value = request.security_version.to_ne_bytes().to_vec();
-        value.extend(deadline.to_ne_bytes());
+        value.extend(deadline.unwrap_or_default().to_ne_bytes());
         value.extend(1_u32.to_ne_bytes());
-        value.extend(0_u32.to_ne_bytes());
+        value.extend(u32::from(request.file_protection_policy.is_some()).to_ne_bytes());
+        for mask in masks {
+            value.extend(mask.to_ne_bytes());
+        }
         self.map("session_active")?
             .update(&auth, &value, MapFlags::ANY)
             .map_err(kernel_error)

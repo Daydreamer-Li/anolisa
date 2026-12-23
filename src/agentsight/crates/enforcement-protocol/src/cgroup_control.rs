@@ -375,30 +375,35 @@ impl CgroupPolicyRequest {
         if self.policy_mode != PolicyMode::Enforce {
             return Err(invalid("enforce mode required"));
         }
-        let policy = &self.file_protection_policy;
-        if policy.version != FILE_PROTECTION_POLICY_VERSION {
-            return Err(invalid("unsupported file policy schema"));
-        }
-        if policy.targets.is_empty() || policy.targets.len() > 64 {
-            return Err(invalid("expected 1..=64 targets"));
-        }
-        for target in &policy.targets {
-            validate_path(&target.path)?;
-            if !(target.protections.read
-                || target.protections.delete
-                || target.protections.ordinary_write)
-            {
-                return Err(invalid("target requests no protections"));
-            }
-            if target.exclusions.len() > 64 {
-                return Err(invalid("too many exclusions"));
-            }
-            for exclusion in &target.exclusions {
-                validate_path(&exclusion.path)?;
-            }
-        }
-        Ok(())
+        validate_file_policy(&self.file_protection_policy)
     }
+}
+
+pub(crate) fn validate_file_policy(
+    policy: &crate::FileProtectionPolicy,
+) -> Result<(), CgroupControlError> {
+    if policy.version != FILE_PROTECTION_POLICY_VERSION {
+        return Err(invalid("unsupported file policy schema"));
+    }
+    if policy.targets.is_empty() || policy.targets.len() > 64 {
+        return Err(invalid("expected 1..=64 targets"));
+    }
+    for target in &policy.targets {
+        validate_path(&target.path)?;
+        if !(target.protections.read
+            || target.protections.delete
+            || target.protections.ordinary_write)
+        {
+            return Err(invalid("target requests no protections"));
+        }
+        if target.exclusions.len() > 64 {
+            return Err(invalid("too many exclusions"));
+        }
+        for exclusion in &target.exclusions {
+            validate_path(&exclusion.path)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_ids(ids: &[Uuid]) -> Result<(), CgroupControlError> {

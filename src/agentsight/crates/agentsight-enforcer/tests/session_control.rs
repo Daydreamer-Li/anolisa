@@ -7,6 +7,7 @@ use uuid::Uuid;
 #[derive(Default)]
 struct Kernel {
     ready: bool,
+    destroyed: bool,
     now: u64,
     invalidated: HashSet<Uuid>,
     installs: usize,
@@ -39,6 +40,9 @@ impl SessionKernel for Kernel {
     fn instance_ready(&self, _id: Uuid) -> bool {
         self.ready
     }
+    fn instance_destroyed(&self, _: Uuid) -> bool {
+        self.destroyed
+    }
     fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError> {
         if self.fail_invalidate {
             return Err(err("internal_error"));
@@ -49,7 +53,7 @@ impl SessionKernel for Kernel {
     fn install(
         &mut self,
         request: &SessionPolicyRequest,
-        _deadline: u64,
+        _deadline: Option<u64>,
     ) -> Result<(), RemoteError> {
         assert!(
             self.invalidated.contains(&request.authorization_id),
@@ -95,7 +99,9 @@ fn request(instance: &SessionInstanceStatus, name: &str) -> SessionPolicyRequest
         authorization_id: Uuid::new_v4(),
         expected_version: 0,
         security_version: 1,
-        valid_until_ms: 100,
+        lifetime: SessionLifetime::Deadline,
+        valid_until_ms: Some(100),
+        file_protection_policy: None,
         coverage_mode: CgroupCoverageMode::FileSyscalls,
         grants: vec![SessionFileGrant {
             path: format!("/private/{name}"),
@@ -260,8 +266,45 @@ fn expiry_keeps_identity_and_never_extends_on_replay() {
     let status = apply(&mut controller, &req).unwrap();
     assert_eq!(status.state, SessionPolicyState::Expired);
     assert!(!status.coverage_ready);
-    assert_eq!(status.deadline_ns, "100");
+    assert_eq!(status.deadline_ns.as_deref(), Some("100"));
 }
+#[test]
+fn instance_lifetime_is_explicit_and_destruction_is_terminal() {
+    let (mut controller, instance) = setup();
+    let mut req = request(&instance, "a");
+    req.valid_until_ms = None;
+    assert_eq!(
+        apply(&mut controller, &req).unwrap_err().code,
+        "invalid_request"
+    );
+    req.lifetime = SessionLifetime::Instance;
+    req.valid_until_ms = Some(100);
+    assert_eq!(
+        apply(&mut controller, &req).unwrap_err().code,
+        "invalid_request"
+    );
+    req.valid_until_ms = None;
+    assert_eq!(apply(&mut controller, &req).unwrap().deadline_ns, None);
+    controller.kernel_mut().now = u64::MAX;
+    assert!(get(&mut controller, req.authorization_id).coverage_ready);
+    controller.kernel_mut().ready = false;
+    assert_eq!(
+        get(&mut controller, req.authorization_id).state,
+        SessionPolicyState::Degraded
+    );
+    assert!(controller.depends_on(instance.registration_id));
+    controller.kernel_mut().destroyed = true;
+    assert!(!controller.depends_on(instance.registration_id));
+    let status = get(&mut controller, req.authorization_id);
+    assert_eq!(status.state, SessionPolicyState::Revoked);
+    assert!(status.gaps.contains(&"session_instance_destroyed".into()));
+    assert!(!status.policy_committed && !status.coverage_ready);
+    assert_eq!(
+        apply(&mut controller, &req).unwrap_err().code,
+        "target_stale"
+    );
+}
+
 #[test]
 fn recreated_session_never_reuses_old_authorization_or_key() {
     let (mut controller, instance) = setup();

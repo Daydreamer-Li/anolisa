@@ -66,9 +66,9 @@ int BPF_PROG(session_rename, const struct path *old_dir, struct dentry *old_entr
     if (ret) return ret;
     struct inode *inode = BPF_CORE_READ(old_entry, d_inode);
     bool directory = inode && (BPF_CORE_READ(inode, i_mode) & 0170000) == 0040000;
-    int denied = session_check(old_entry, 4, directory);
+    int denied = session_check(old_entry, 4 | SESSION_MOVE, directory);
     if (denied) return denied;
-    denied = session_check(new_entry, 2 | 4, directory);
+    denied = session_check(new_entry, 2 | 4 | SESSION_MOVE, directory);
     if (denied) return denied;
     return session_check(BPF_CORE_READ(new_dir, dentry), 2, false);
 }
@@ -160,11 +160,20 @@ int session_exit(struct bpf_raw_tracepoint_args *ctx)
     bpf_map_delete_elem(&pending_exec, &pointer);
     struct task_struct *leader = BPF_CORE_READ(task, group_leader);
     // 最后一个线程退出才结束实例；主线程提前退出不能让其他线程丢失授权。
-    int live = BPF_CORE_READ(task, signal, live.counter);
-    if (leader && live == 0) {
+    int live = 0;
+    bool verified = !BPF_CORE_READ_INTO(&live, task, signal, live.counter);
+    if (leader && (!verified || live == 0)) {
         struct instance_key instance_key = { .tgid = BPF_CORE_READ(task, tgid), .start = BPF_CORE_READ(leader, start_boottime) };
         struct instance_value *instance = bpf_map_lookup_elem(&runtime_instances, &instance_key);
-        if (instance) { __u32 id = instance->instance; bpf_map_delete_elem(&observed_instances, &id); }
+        if (instance) {
+            __u32 id = instance->instance;
+            struct runtime_lifecycle *lifecycle = bpf_map_lookup_elem(&instance_lifecycle, &id);
+            if (lifecycle) {
+                if (verified) *(volatile __u32 *)&lifecycle->state = 2;
+                else *(volatile __u32 *)&lifecycle->uncertain = 1;
+            }
+            bpf_map_delete_elem(&observed_instances, &id);
+        }
     }
     return 0;
 }
