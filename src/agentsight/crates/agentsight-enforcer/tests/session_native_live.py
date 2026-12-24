@@ -253,8 +253,9 @@ def verify(binary):
     sockets.mkdir(mode=0o700)
     base = Path('/sys/fs/cgroup/memory') / sockets.name
     base.mkdir()
-    target_root = base / 'target'
-    target_root.mkdir()
+    target_roots = [base / name for name in ('target-a', 'target-b')]
+    for target_root in target_roots:
+        target_root.mkdir()
     view = run / 'view'
     for name in ['a', 'b']:
         (view / name).mkdir(parents=True)
@@ -293,8 +294,9 @@ def verify(binary):
     try:
         if json.loads(harness.stdout.readline()) != {'ready': True}:
             raise RuntimeError('kernel harness did not initialize')
-        call({'fixture': 'provide', 'target': target, 'view': str(view)})
-        for _ in range(2):
+        for target_root in target_roots:
+            target = {**target, 'registration_id': str(uuid.uuid4()), 'cgroup_id': str(target_root.stat().st_ino)}
+            call({'fixture': 'provide', 'target': target, 'view': str(view)})
             child = subprocess.Popen(['unshare', '--pid', '--fork', '--mount-proc', '--kill-child', sys.executable,
                                       __file__, '--actor', str(target_root), str(sockets / str(len(actors)))],
                                      stdout=subprocess.PIPE, text=True)
@@ -326,7 +328,7 @@ def verify(binary):
             record('verified_delegated_instance', instance, instance['coverage_ready'] and metadata['local_pid'] == 1)
             current = []
             for name in ['a', 'b']:
-                policy = {'instance_id': instance['instance_id'], 'session_key': name,
+                policy = {'registration_id': target['registration_id'], 'session_key': name,
                           'authorization_id': str(uuid.uuid4()), 'expected_version': 0, 'security_version': 1,
                           'valid_until_ms': int(time.time() * 1000) + 60000, 'coverage_mode': 'file_syscalls',
                           'grants': [{'path': '/' + name, 'permissions': 7}]}

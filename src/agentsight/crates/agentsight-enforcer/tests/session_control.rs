@@ -43,7 +43,7 @@ impl SessionKernel for Kernel {
     fn instance_destroyed(&self, _: Uuid) -> bool {
         self.destroyed
     }
-    fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError> {
+    fn invalidate(&mut self, _: Uuid, request: &SessionPolicyRequest) -> Result<(), RemoteError> {
         if self.fail_invalidate {
             return Err(err("internal_error"));
         }
@@ -52,6 +52,7 @@ impl SessionKernel for Kernel {
     }
     fn install(
         &mut self,
+        _: Uuid,
         request: &SessionPolicyRequest,
         _deadline: Option<u64>,
     ) -> Result<(), RemoteError> {
@@ -94,7 +95,8 @@ fn setup() -> (SessionController<Kernel>, SessionInstanceStatus) {
 }
 fn request(instance: &SessionInstanceStatus, name: &str) -> SessionPolicyRequest {
     SessionPolicyRequest {
-        instance_id: instance.instance_id,
+        registration_id: Some(instance.registration_id),
+        instance_id: None,
         session_key: SessionKey(name.into()),
         authorization_id: Uuid::new_v4(),
         expected_version: 0,
@@ -329,10 +331,44 @@ fn recreated_session_never_reuses_old_authorization_or_key() {
     );
 }
 #[test]
+fn registration_cannot_be_rebound_even_after_runtime_exit() {
+    let (mut controller, instance) = setup();
+    let same = SessionOperation::RegisterInstance {
+        registration_id: instance.registration_id,
+        instance_key: instance.instance_key,
+    };
+    assert_eq!(
+        controller.dispatch(same).unwrap(),
+        SessionResponse::Instance(instance.clone())
+    );
+    let second = SessionOperation::RegisterInstance {
+        registration_id: instance.registration_id,
+        instance_key: Uuid::new_v4(),
+    };
+    assert_eq!(
+        controller.dispatch(second.clone()).unwrap_err().code,
+        "registration_conflict"
+    );
+    controller.kernel_mut().destroyed = true;
+    assert_eq!(
+        controller.dispatch(second).unwrap_err().code,
+        "registration_conflict"
+    );
+    // 即使迟到的首次申请还没有授权记录，也不能换绑到新进程。
+    assert_eq!(
+        apply(&mut controller, &request(&instance, "late"))
+            .unwrap_err()
+            .code,
+        "target_stale"
+    );
+    assert!(controller.kernel().invalidated.is_empty());
+}
+
+#[test]
 fn unknown_instance_is_rejected_before_mutation() {
     let (mut controller, instance) = setup();
     let mut req = request(&instance, "a");
-    req.instance_id = Uuid::new_v4();
+    req.registration_id = Some(Uuid::new_v4());
     assert_eq!(apply(&mut controller, &req).unwrap_err().code, "not_found");
     assert!(controller.kernel().invalidated.is_empty());
 }
@@ -372,6 +408,46 @@ fn changed_same_version_and_legacy_wire_fields_are_rejected() {
     }
 }
 #[test]
+fn apply_uses_runtime_instance_id_and_accepts_legacy_name() {
+    let (_, instance) = setup();
+    let req = request(&instance, "a");
+    let mut body = serde_json::to_value(SessionOperation::Apply(req.clone())).unwrap();
+    assert_eq!(
+        body["params"]["registration_id"],
+        instance.registration_id.to_string()
+    );
+    assert!(body["params"].get("runtime_instance_id").is_none());
+    body["params"]["runtime_instance_id"] = instance.instance_id.to_string().into();
+    assert!(
+        serde_json::from_value::<SessionOperation>(body.clone())
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    let params = body["params"].as_object_mut().unwrap();
+    params.remove("registration_id");
+    let id = params.remove("runtime_instance_id").unwrap();
+    assert!(
+        serde_json::from_value::<SessionOperation>(body.clone())
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    body["params"]["instance_id"] = id.clone();
+    let from_legacy = serde_json::from_value::<SessionOperation>(body.clone()).unwrap();
+    assert_eq!(
+        from_legacy,
+        SessionOperation::Apply(SessionPolicyRequest {
+            registration_id: None,
+            instance_id: Some(instance.instance_id),
+            ..req
+        })
+    );
+    body["params"]["runtime_instance_id"] = id;
+    assert!(serde_json::from_value::<SessionOperation>(body).is_err());
+}
+
+#[test]
 fn full_is_not_silently_downgraded() {
     let (mut controller, instance) = setup();
     let mut req = request(&instance, "a");
@@ -396,7 +472,8 @@ fn bounded_records_never_evict_live_authorizations() {
     );
     let SessionResponse::Policies(statuses) = controller
         .dispatch(SessionOperation::List {
-            instance_id: instance.instance_id,
+            registration_id: Some(instance.registration_id),
+            instance_id: None,
         })
         .unwrap()
     else {

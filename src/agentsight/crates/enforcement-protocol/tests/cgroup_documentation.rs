@@ -123,6 +123,8 @@ fn documented_session_requests_decode_as_real_wire_types() {
         request.validate().unwrap();
         match request.operation {
             CgroupOperation::Session(SessionOperation::Apply(policy)) => {
+                assert!(policy.registration_id.is_some());
+                assert!(policy.instance_id.is_none());
                 if keys.is_empty() {
                     assert_eq!(policy.lifetime, SessionLifetime::Instance);
                     assert!(policy.valid_until_ms.is_none());

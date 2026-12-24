@@ -202,7 +202,7 @@ def run(harness_binary, enforcer_binary):
             check('startup_probe_uses_unmanaged_file', control(peer, 'read', path=str(view / 'control')).get('value') == 'unrelated')
             instance = session('register_instance', params)
             check('verified_instance_ready', instance['coverage_ready'])
-            policy = dict(instance_id=instance['instance_id'], session_key='a',
+            policy = dict(registration_id=registered['registration_id'], session_key='a',
                           authorization_id=str(uuid.uuid4()), expected_version=0, security_version=1,
                           valid_until_ms=int(time.time() * 1000) + 60000, coverage_mode='file_syscalls',
                           grants=[dict(path='/a', permissions=3)])
@@ -320,6 +320,9 @@ def run(harness_binary, enforcer_binary):
             check('destroyed_instance_is_terminal', ended['state'] == 'revoked'
                   and 'session_instance_destroyed' in ended['gaps'] and not ended['coverage_ready'])
             session('apply', long_lived, expected_error='target_stale')
+            session('register_instance', {**params, 'instance_key': str(uuid.uuid4())},
+                    expected_error='registration_conflict')
+            check('destroyed_runtime_registration_cannot_be_rebound', True)
             request(dict(command='detach_cgroup_file_policy', params={key: baseline[key] for key in ('binding_id',)} |
                          dict(registration_id=registered['registration_id'], expected_generation=baseline['generation'])))
             request(dict(command='release_cgroup_target', params=dict(registration_id=registered['registration_id'])))

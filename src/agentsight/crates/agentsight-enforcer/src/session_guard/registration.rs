@@ -35,6 +35,16 @@ impl NativeSessionKernel {
             }
             return self.complete_registration(existing.status.instance_id);
         }
+        if self
+            .bound_registrations
+            .get(&registration_id)
+            .is_some_and(|bound| *bound != key)
+        {
+            return Err(failure(
+                "registration_conflict",
+                "container registration already belongs to a Runtime lifetime",
+            ));
+        }
         let target = self.targets.get(&registration_id).ok_or_else(|| {
             failure(
                 "target_identity_unavailable",
@@ -91,6 +101,7 @@ impl NativeSessionKernel {
                 self.roots.len() as u32 + 1
             }
         };
+        self.bound_registrations.insert(registration_id, key);
         self.reserved_instances += 1;
         let number = self.reserved_instances;
         let options = libbpf_sys::bpf_map_create_opts {

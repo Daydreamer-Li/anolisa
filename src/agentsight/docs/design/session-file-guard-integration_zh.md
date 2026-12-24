@@ -1,12 +1,14 @@
-# Session 文件防护：SecCore 与 AW 对接接口
+# Session 文件防护：单 Runtime 联调接口
 
-> 内部联调评估稿：以 `feature/sight/session-guard-pr-base` 工作树上的 Sight 接口为准，不是已发布的接口。基线为 [#14892](https://github.com/agentic-os-org/ANOLISA/pull/14892) 的 `1fda98788`，叠加 [#14377](https://github.com/agentic-os-org/ANOLISA/pull/14377) 的 `f973a4202` cgroup 变更和 Session 集成改动。两条 PR 均为本地集成输入，不代表已合入上游。
+> 内部联调评估稿：以 `feature/sight/session-single-runtime` 工作树上的 Sight 接口为准，不是已发布的接口。基线为 [#14892](https://github.com/agentic-os-org/ANOLISA/pull/14892) 的 `1fda98788`，叠加 [#14377](https://github.com/agentic-os-org/ANOLISA/pull/14377) 的 `f973a4202` cgroup 变更和 Session 集成改动。两条 PR 均为本地集成输入，不代表已合入上游。
+
+**本接口仅用于单 Runtime 部署：每个 Agent 业务容器根 cgroup 的 `registration_id` 只绑定一次 Runtime 进程生命周期。** 一个 Runtime 可以承载多个 Session；普通 Shell 后代继承会话身份，不另登记。Sight 拒绝在同一登记下换绑另一个 Runtime，即使旧 Runtime 已退出。Runtime 重启须使用新的业务 cgroup 登记并重新交付 FD；本版不支持在原 cgroup 内重启后沿用旧登记，也不支持热切换进程。
 
 Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独立 PID 树策略与它共存，用于原有 PID 路径；不把 PID 树 ID 当作会话身份，也不自动把 Session 授权绑定到 PID 树。
 
 ## 一个容器基线，多份会话授权
 
-**多会话需要分别下发授权，但不需要创建多个容器 Binding。** 同一 Runtime 的 A、B 共用一个进程和一张线程表。SecCore 用同一个 `instance_id`，为 A 和 B 各发送一次 `session.apply`，每份授权有自己的 `authorization_id`、版本和期限。Sight 已支持这一接口；SecCore 需要把现有的容器基线下发与会话授权下发分开。
+**多会话需要分别下发授权，但不需要创建多个容器 Binding。** 同一 Runtime 的 A、B 共用一个进程和一张线程表。SecCore 用同一个 `registration_id`，为 A 和 B 各发送一次 `session.apply`，每份授权有自己的 `authorization_id`、版本和期限。Sight 已支持这一接口；SecCore 需要把现有的容器基线下发与会话授权下发分开。
 
 | 层级 | 当前接口及下发粒度 |
 | --- | --- |
@@ -40,13 +42,13 @@ Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独�
 | `register_instance` | `registration_id`、`instance_key` | `instance`：`instance_id`、`registration_id`、`instance_key`、`carrier_abi`、`coverage_ready` |
 | `apply` | 见下表 | `policy`：`request`、`deadline_ns`（有限期限为十进制字符串，随实例有效为 `null`）、`state`、`policy_committed`、`coverage_ready`、`gaps` |
 | `get` | `authorization_id` | `policy` |
-| `list` | `instance_id` | `policies`：实例记录，包括终态 |
+| `list` | `registration_id` | `policies`：该登记所绑定 Runtime 的授权记录，包括终态 |
 | `revoke` | `authorization_id`、`expected_version` | `policy`：Sight 从授权记录找实例，成功时 `state=revoked` |
 | `get_audit` | `after_sequence`（首轮为 0）、`limit`（1–64） | `audit`：拒绝事件、`next_sequence`、`oldest_sequence`、`history_lost`、`kernel_errors`、`read_errors`、`audit_ready`；历史有界 |
 
 | `apply` 字段 | 当前候选约定 |
 | --- | --- |
-| `instance_id` | Sight 登记返回的 UUID，不是 `instance_key`。一份登记只对应一次 Runtime 分配；不支持同进程原地换批。换分配须终止旧 Runtime 并重新登记。 |
+| `registration_id` | 单 Runtime 下发使用 `register_observed_cgroup_target` 返回的业务容器登记 UUID。Sight 查找该登记绑定的唯一 Runtime；不是 Pod UID、ECI/ECS 实例 ID，也不是裸 cgroup ID。 |
 | `session_key` | 全新会话生命周期使用的唯一键，AW 与 SecCore 使用相同的 UTF-8 原值。拒绝纯空白、控制字符或超过 256 字节的值。 |
 | `authorization_id` | 同一实例、同一会话键的稳定非零 UUID。撤销后不能重用键或授权 ID；同名重建用新键和新授权 ID。 |
 | `expected_version`、`security_version` | 非负整数；首次期望版本为 0，新版本必须大于期望版本；更新的期望值匹配最后一次对账的版本。 |
@@ -54,6 +56,8 @@ Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独�
 | `coverage_mode` | 只接受显式 `file_syscalls`，不自动降级 `full`。 |
 | `file_protection_policy` | 可选，复用容器的 `version`、`topology_mode`、`targets` 结构，按会话额外禁止读、普通写或删除。`exact_file` 定位已核验的文件对象，`directory_tree` 支持下面说明的例外。省略表示没有附加禁止规则，不改变 `grants` 的默认拒绝。 |
 | `grants` | 最多 64 项 `{path,permissions}`，路径是已纳管范围内、真实业务视图中的目录。`1` 读、`2` 普通写/创建、`4` 删除/改名，按位组合。空列表不给受管目录权限。通过会话检查也不能覆盖容器基线拒绝。 |
+
+`session.apply` 和 `session.list` 推荐只传 `registration_id` 作为目标。兼容旧客户端时，`apply` 可改传 `runtime_instance_id`（旧名 `instance_id`），`list` 可改传 `instance_id`，但同一请求必须二选一。策略回执的 `request` 保留所选定位方式（旧 `apply.instance_id` 序列化为 `runtime_instance_id`）。实例登记回执和 AW 的 FD 交接仍沿用 `instance_id`。
 
 SecCore 不需要计算授权摘要；Sight 返回完整 `request` 供对账。重试须携带同一份请求。同一版本的授权内容发生变化时，Sight 拒绝覆盖。控制 socket 仅对可信控制端开放，授权 ID 不用于鉴权。
 
@@ -72,7 +76,7 @@ A：授权随实例有效，可读写 `/workspaces/a`，但禁止读 `/workspace
   "request_id": "00000000-0000-4000-8000-000000000002",
   "command": {"command": "cgroup", "params": {"operation": {"command": "session", "params": {
     "command": "apply", "params": {
-      "instance_id": "00000000-0000-4000-8000-000000000010",
+      "registration_id": "00000000-0000-4000-8000-000000000010",
       "session_key": "example-session-a",
       "authorization_id": "00000000-0000-4000-8000-000000000011",
       "expected_version": 0,
@@ -103,7 +107,7 @@ B：在纳管范围内只允许读写 `/workspaces/b`（仍须通过容器基线
   "request_id": "00000000-0000-4000-8000-000000000003",
   "command": {"command": "cgroup", "params": {"operation": {"command": "session", "params": {
     "command": "apply", "params": {
-      "instance_id": "00000000-0000-4000-8000-000000000010",
+      "registration_id": "00000000-0000-4000-8000-000000000010",
       "session_key": "example-session-b",
       "authorization_id": "00000000-0000-4000-8000-000000000012",
       "expected_version": 0,
@@ -121,7 +125,7 @@ B：在纳管范围内只允许读写 `/workspaces/b`（仍须通过容器基线
 
 ### SecCore 需要调整什么
 
-- 容器基线继续走原接口；另接 `session` 子命令。按 `instance_id + session_key` 管理每份授权的 ID、版本和期限；不用容器 Binding 的版本替代会话版本。
+- 容器基线继续走原接口；会话授权使用 `registration_id + session_key` 管理，不用容器 Binding 的版本替代会话版本。请先等待该登记上的 Runtime 就绪：没有绑定返回 `not_found`，未就绪不提交授权，已销毁或已释放的登记拒绝下发（`target_stale`）。另一个 Runtime 尝试使用同一登记会返回 `registration_conflict`，不会抢占旧绑定或选择最新进程。
 - 超时、`commit_indeterminate` 或提交失败后先 `get` / `list`，不要另造授权 ID，也不要假定旧权限仍然有效。进入安装后失败时可推进已记录版本并保留 `blocked` 状态，避免该会话继续使用旧权限；不撤销其他会话。未撤权时提交完全相同的 `apply` 会查询当前状态；`revoked` 不可用更高版本复活，同名重建须用新 `session_key` 和新授权 ID。
 - 对 `expired`、`degraded`、`blocked` 或 `revoked` 不发放执行许可。授权期限由内核检查，不依赖 SecCore 在线。父容器解除前先结束其依赖的会话；AW 不参与策略下发。
 

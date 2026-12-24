@@ -77,8 +77,16 @@ impl SessionLifetime {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionPolicyRequest {
-    /// Sight 签发、已核验的 Runtime 实例句柄。
-    pub instance_id: Uuid,
+    /// 单 Runtime 模式下首选的容器登记句柄。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registration_id: Option<Uuid>,
+    /// 旧客户端的显式 Runtime 句柄；不得与容器登记句柄同时传递。
+    #[serde(
+        rename = "runtime_instance_id",
+        alias = "instance_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instance_id: Option<Uuid>,
     /// The immutable key shared by dispatch and policy submission.
     pub session_key: SessionKey,
     /// 同一身份的稳定授权 ID，不跨实例/身份复用。
@@ -104,7 +112,8 @@ pub struct SessionPolicyRequest {
 impl SessionPolicyRequest {
     /// 仅校验类型与内容，不代表真实对象和内核执行已就绪。
     pub fn validate(&self) -> Result<(), CgroupControlError> {
-        ids(&[self.instance_id, self.authorization_id])?;
+        validate_runtime_selector(self.registration_id, self.instance_id)?;
+        ids(&[self.authorization_id])?;
         self.session_key.validate()?;
         match (self.lifetime, self.valid_until_ms) {
             (SessionLifetime::Deadline, Some(until)) if until > 0 => {}
@@ -183,8 +192,12 @@ pub enum SessionOperation {
     },
     /// 有界返回实例的全部会话状态，不静默截断。
     List {
-        /// 实例句柄。
-        instance_id: Uuid,
+        /// 单 Runtime 的容器登记句柄。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        registration_id: Option<Uuid>,
+        /// 旧客户端直接指定实例的兼容入口。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instance_id: Option<Uuid>,
     },
     /// 失效后仍保留身份，不退回无会话基线。
     Revoke {
@@ -211,7 +224,10 @@ impl SessionOperation {
             } => ids(&[*registration_id, *instance_key]),
             Self::Apply(request) => request.validate(),
             Self::Get { authorization_id } => ids(&[*authorization_id]),
-            Self::List { instance_id } => ids(&[*instance_id]),
+            Self::List {
+                registration_id,
+                instance_id,
+            } => validate_runtime_selector(*registration_id, *instance_id),
             Self::Revoke {
                 authorization_id,
                 expected_version,
@@ -354,6 +370,18 @@ pub enum SessionResponse {
     Policies(Vec<SessionPolicyStatus>),
     /// 有界拒绝审计页。
     Audit(SessionAuditPage),
+}
+
+fn validate_runtime_selector(
+    registration_id: Option<Uuid>,
+    instance_id: Option<Uuid>,
+) -> Result<(), CgroupControlError> {
+    match (registration_id, instance_id) {
+        (Some(id), None) | (None, Some(id)) => ids(&[id]),
+        _ => Err(invalid(
+            "specify exactly one registration_id or runtime instance ID",
+        )),
+    }
 }
 
 fn ids(values: &[Uuid]) -> Result<(), CgroupControlError> {

@@ -40,6 +40,8 @@ pub struct NativeSessionKernel {
     targets: HashMap<Uuid, Target>,
     proofs: HashMap<Uuid, SessionInstanceProof>,
     instances: HashMap<Uuid, Instance>,
+    // 已开始登记的容器不允许换成另一 Runtime，即使 FD 交付失败。
+    bound_registrations: HashMap<Uuid, Uuid>,
     roots: Vec<(CgroupId, CgroupHierarchy)>,
     retained_rules: usize,
     retained_files: usize,
@@ -178,6 +180,7 @@ impl NativeSessionKernel {
             targets: HashMap::new(),
             proofs: source,
             instances: HashMap::new(),
+            bound_registrations: HashMap::new(),
             roots: Vec::new(),
             retained_rules: 0,
             retained_files: 0,
@@ -305,10 +308,14 @@ impl NativeSessionKernel {
         }
     }
 
-    fn key(&self, request: &SessionPolicyRequest) -> Result<Vec<u8>, RemoteError> {
+    fn key(
+        &self,
+        instance_id: Uuid,
+        request: &SessionPolicyRequest,
+    ) -> Result<Vec<u8>, RemoteError> {
         let instance = self
             .instances
-            .get(&request.instance_id)
+            .get(&instance_id)
             .ok_or_else(|| failure("not_found", "unknown session instance"))?;
         let mut key = request.session_key.digest().map_err(kernel_error)?.to_vec();
         key.extend(instance.number.to_ne_bytes());
@@ -411,8 +418,12 @@ impl SessionKernel for NativeSessionKernel {
             .and_then(|bytes| word64(&bytes).ok())
             == Some(instance.proof.start_boottime_ns)
     }
-    fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError> {
-        let key = self.key(request)?;
+    fn invalidate(
+        &mut self,
+        instance_id: Uuid,
+        request: &SessionPolicyRequest,
+    ) -> Result<(), RemoteError> {
+        let key = self.key(instance_id, request)?;
         let mut value = request.security_version.to_ne_bytes().to_vec();
         value.extend(0_u64.to_ne_bytes());
         value.resize(48, 0);
@@ -422,12 +433,13 @@ impl SessionKernel for NativeSessionKernel {
     }
     fn install(
         &mut self,
+        instance_id: Uuid,
         request: &SessionPolicyRequest,
         deadline: Option<u64>,
     ) -> Result<(), RemoteError> {
         let instance = self
             .instances
-            .get(&request.instance_id)
+            .get(&instance_id)
             .ok_or_else(|| failure("not_found", "unknown instance"))?;
         let target = self
             .targets
@@ -455,7 +467,7 @@ impl SessionKernel for NativeSessionKernel {
         }
         let identity_list =
             inspect_file_objects(&files.iter().collect::<Vec<_>>()).map_err(kernel_error)?;
-        let auth = self.key(request)?;
+        let auth = self.key(instance_id, request)?;
         let mut prefix = auth.clone();
         prefix.extend(request.security_version.to_ne_bytes());
         let mut masks = [0_u64; 3];
@@ -557,7 +569,7 @@ impl SessionKernel for NativeSessionKernel {
         }
         let instance = self
             .instances
-            .get_mut(&request.instance_id)
+            .get_mut(&instance_id)
             .ok_or_else(|| failure("not_found", "unknown instance"))?;
         self.retained_files += files.len();
         // 先保留真实引用；写入部分规则后失败也不能释放其对象。
