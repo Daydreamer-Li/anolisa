@@ -332,8 +332,13 @@ def verify(binary):
             for name in ['a', 'b']:
                 policy = {'registration_id': target['registration_id'], 'session_key': name,
                           'authorization_id': str(uuid.uuid4()), 'expected_version': 0, 'security_version': 1,
-                          'valid_until_ms': int(time.time() * 1000) + 60000, 'coverage_mode': 'file_syscalls',
-                          'grants': [{'path': '/' + name, 'permissions': 7}]}
+                          'valid_until_ms': int(time.time() * 1000) + 60000, 'coverage_mode': 'file_syscalls'}
+                if name == 'a':
+                    policy['file_protection_policy'] = {
+                        'version': 1, 'topology_mode': 'static_at_apply',
+                        'targets': [{'path': '/b/secret', 'kind': 'exact_file', 'exclusions': [],
+                                     'protections': {'read': True, 'ordinary_write': True, 'delete': False}}],
+                    }
                 reply = call({'command': 'apply', 'params': policy})['data']
                 record('session_policy_' + name, reply, reply['state'] == 'enforced' and reply['coverage_ready'])
                 current.append(policy)
@@ -379,7 +384,10 @@ def verify(binary):
         control(first, 'mark', session_key='new-b')
         record('new_key_reads_own_directory', result := control(first, 'read', path=str(view / 'b/secret')), result.get('value') == 'b')
         a = policies[0][0]
-        failed = {**a, 'expected_version': 1, 'security_version': 2, 'grants': [{'path': '/a/missing-dir', 'permissions': 1}]}
+        deny = a['file_protection_policy']
+        failed = {**a, 'expected_version': 1, 'security_version': 2, 'file_protection_policy': {
+            **deny, 'targets': [{**deny['targets'][0], 'path': '/a/missing-file'}],
+        }}
         failure = call({'command': 'apply', 'params': failed}, allow_error=True)
         record('real_update_install_failure', failure, 'Err' in failure)
         status = call({'command': 'get', 'params': {'authorization_id': a['authorization_id']}})['data']

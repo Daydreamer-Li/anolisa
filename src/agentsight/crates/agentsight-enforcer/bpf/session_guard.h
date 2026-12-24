@@ -32,7 +32,6 @@ struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(map_flags, BPF_F_NO_PREALLOC); 
 struct scope_key { __u64 ino; __u32 dev, generation, domain, pad; };
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(map_flags, BPF_F_NO_PREALLOC); __uint(max_entries, 4096); __type(key, struct scope_key); __type(value, __u32); } private_scopes SEC(".maps");
 struct grant_key { struct authorization_key authorization; __u64 version, ino; __u32 dev, generation; };
-struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(map_flags, BPF_F_NO_PREALLOC); __uint(max_entries, 4096); __type(key, struct grant_key); __type(value, __u32); } session_grants SEC(".maps");
 struct deny_rule { __u64 includes, excludes; __u32 exact, pad; };
 struct deny_name { struct grant_key parent; __u32 length; char name[256]; __u32 pad; };
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(map_flags, BPF_F_NO_PREALLOC); __uint(max_entries, 4096); __type(key, struct grant_key); __type(value, struct deny_rule); } session_denies SEC(".maps");
@@ -218,7 +217,6 @@ static __noinline int session_check(struct dentry *entry, __u32 operation, bool 
         && *(volatile __u32 *)&lifecycle->state == 1 && !*(volatile __u32 *)&lifecycle->uncertain
         && (!active->deadline || active->deadline > bpf_ktime_get_boot_ns());
     struct grant_key grant = { .authorization = auth_key, .version = version };
-    __u32 allowed = 0;
     __u64 original_ino = 0;
 #pragma clang loop unroll(disable)
     for (int depth = 0; depth < 64; depth++) {
@@ -233,18 +231,10 @@ static __noinline int session_check(struct dentry *entry, __u32 operation, bool 
             || BPF_CORE_READ_INTO(&scope.generation, inode, i_generation)) return session_denied(tag, operation, 5, original_ino, version);
         if (!depth) original_ino = scope.ino;
         __u32 *boundary = bpf_map_lookup_elem(&private_scopes, &scope);
-        if (authorized) {
-            grant.ino = scope.ino; grant.dev = scope.dev; grant.generation = scope.generation;
-            __u32 *mask = bpf_map_lookup_elem(&session_grants, &grant);
-            if (mask) allowed |= *mask & 7;
-        }
-        // 受管目录互不重叠；授权只允许该边界及其内部目录，因此在边界处即可完成判定。
         if (boundary) {
             if (anchor) return session_denied(tag, operation, 6, original_ino, version);
             if (!tag.valid) return session_denied(tag, operation, 1, original_ino, version);
             if (!authorized) return session_denied(tag, operation, 2, original_ino, version);
-            if ((allowed & operation) != operation)
-                return session_denied(tag, operation, 3, original_ino, version);
             if (active && active->restricted) {
                 __u64 requested = ((restrict_op & 1) ? active->tree_read : 0)
                     | ((restrict_op & 2) ? active->tree_write : 0)

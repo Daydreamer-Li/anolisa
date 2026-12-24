@@ -46,16 +46,6 @@ impl SessionKey {
     }
 }
 
-/// 明确授予某个真实目录范围的操作，和旧 protections=true 的禁止语义分开。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionFileGrant {
-    /// 可信实例业务视图中的目录；不跟随符号链接或跨挂载。
-    pub path: String,
-    /// read=1、write/create=2、delete/rename=4；不能包含其他位。
-    pub permissions: u32,
-}
-
 /// 会话授权的有效期模式；漏填截止时间不能升级为长期授权。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,13 +83,11 @@ pub struct SessionPolicyRequest {
     /// 有限期限的绝对 Unix 毫秒；随实例有效时省略。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid_until_ms: Option<u64>,
-    /// 仅收紧授权的附加文件策略，不改变默认拒绝。
+    /// The complete deny policy; omission or empty targets clears session denies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_protection_policy: Option<crate::FileProtectionPolicy>,
     /// 当前只接受显式 file_syscalls；不自动降级 full。
     pub coverage_mode: CgroupCoverageMode,
-    /// 授权范围。空集合表示该会话没有任何受管目录权限。
-    pub grants: Vec<SessionFileGrant>,
 }
 impl SessionPolicyRequest {
     /// 仅校验类型与内容，不代表真实对象和内核执行已就绪。
@@ -116,34 +104,15 @@ impl SessionPolicyRequest {
             }
         }
         if let Some(policy) = &self.file_protection_policy {
-            crate::cgroup_control::validate_file_policy(policy)?;
+            crate::cgroup_control::validate_file_policy(policy, true)?;
         }
         if self.security_version == 0
             || self.security_version <= self.expected_version
             || self.coverage_mode != CgroupCoverageMode::FileSyscalls
-            || self.grants.len() > 64
         {
             return Err(invalid(
-                "explicit file_syscalls, deadline and increasing version required",
+                "explicit file_syscalls and increasing version required",
             ));
-        }
-        for grant in &self.grants {
-            if grant.path == "/"
-                || !grant.path.starts_with('/')
-                || grant.path.len() > 4096
-                || grant.path.chars().any(char::is_control)
-                || grant
-                    .path
-                    .split('/')
-                    .skip(1)
-                    .any(|part| part.is_empty() || matches!(part, "." | ".."))
-                || grant.permissions == 0
-                || grant.permissions & !7 != 0
-            {
-                return Err(invalid(
-                    "normalized non-root directory and operation mask required",
-                ));
-            }
         }
         Ok(())
     }

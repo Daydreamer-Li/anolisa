@@ -375,18 +375,22 @@ impl CgroupPolicyRequest {
         if self.policy_mode != PolicyMode::Enforce {
             return Err(invalid("enforce mode required"));
         }
-        validate_file_policy(&self.file_protection_policy)
+        validate_file_policy(&self.file_protection_policy, false)
     }
 }
 
 pub(crate) fn validate_file_policy(
     policy: &crate::FileProtectionPolicy,
+    allow_empty: bool,
 ) -> Result<(), CgroupControlError> {
     if policy.version != FILE_PROTECTION_POLICY_VERSION {
         return Err(invalid("unsupported file policy schema"));
     }
-    if policy.targets.is_empty() || policy.targets.len() > 64 {
+    if !allow_empty && policy.targets.is_empty() {
         return Err(invalid("expected 1..=64 targets"));
+    }
+    if policy.targets.len() > 64 {
+        return Err(invalid("expected at most 64 targets"));
     }
     for target in &policy.targets {
         validate_path(&target.path)?;

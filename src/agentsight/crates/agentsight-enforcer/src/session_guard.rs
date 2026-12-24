@@ -111,7 +111,6 @@ impl NativeSessionKernel {
             ("pending_exec", 8, 48),
             ("session_active", 40, 48),
             ("private_scopes", 24, 4),
-            ("session_grants", 64, 4),
             ("session_denies", 64, 24),
             ("session_names", 328, 8),
             ("session_errors", 4, 8),
@@ -438,34 +437,15 @@ impl SessionKernel for NativeSessionKernel {
             .get(&instance.status.registration_id)
             .ok_or_else(|| failure("not_found", "unknown parent"))?;
         let mut files = Vec::new();
-        for grant in &request.grants {
-            if !instance
-                .proof
-                .managed_directories
-                .iter()
-                .any(|root| std::path::Path::new(&grant.path).starts_with(root))
-            {
-                return Err(failure(
-                    "unsupported_policy",
-                    "grant outside declared managed directories",
-                ));
-            }
-            files.push(
-                target
-                    .view
-                    .session_directory(&grant.path)
-                    .map_err(kernel_error)?,
-            );
-        }
-        let identity_list =
-            inspect_file_objects(&files.iter().collect::<Vec<_>>()).map_err(kernel_error)?;
         let auth = self.key(request)?;
         let mut prefix = auth.clone();
         prefix.extend(request.security_version.to_ne_bytes());
         let mut masks = [0_u64; 3];
         let mut denied = BTreeMap::<Vec<u8>, (u64, u64, u32)>::new();
         let mut names = BTreeMap::<Vec<u8>, u64>::new();
-        if let Some(policy) = &request.file_protection_policy {
+        if let Some(policy) = &request.file_protection_policy
+            && !policy.targets.is_empty()
+        {
             for path in policy.targets.iter().flat_map(|target| {
                 std::iter::once(&target.path).chain(target.exclusions.iter().map(|item| &item.path))
             }) {
@@ -551,7 +531,8 @@ impl SessionKernel for NativeSessionKernel {
             }
             files.extend(resolved.held);
         }
-        if self.retained_rules + identity_list.len() + denied.len() + names.len() > 4096
+        let restricted = !denied.is_empty() || !names.is_empty();
+        if self.retained_rules + denied.len() + names.len() > 4096
             || self.retained_files + files.len() > 4096
         {
             return Err(failure(
@@ -566,13 +547,6 @@ impl SessionKernel for NativeSessionKernel {
         self.retained_files += files.len();
         // 先保留真实引用；写入部分规则后失败也不能释放其对象。
         instance.held.extend(files);
-        for (identity, grant) in identity_list.into_iter().zip(&request.grants) {
-            let key = [prefix.clone(), object_key(identity)].concat();
-            self.map("session_grants")?
-                .update(&key, &grant.permissions.to_ne_bytes(), MapFlags::ANY)
-                .map_err(kernel_error)?;
-            self.retained_rules += 1;
-        }
         for (key, (includes, excludes, exact)) in denied {
             let mut value = includes.to_ne_bytes().to_vec();
             value.extend(excludes.to_ne_bytes());
@@ -592,7 +566,7 @@ impl SessionKernel for NativeSessionKernel {
         let mut value = request.security_version.to_ne_bytes().to_vec();
         value.extend(deadline.unwrap_or_default().to_ne_bytes());
         value.extend(1_u32.to_ne_bytes());
-        value.extend(u32::from(request.file_protection_policy.is_some()).to_ne_bytes());
+        value.extend(u32::from(restricted).to_ne_bytes());
         for mask in masks {
             value.extend(mask.to_ne_bytes());
         }

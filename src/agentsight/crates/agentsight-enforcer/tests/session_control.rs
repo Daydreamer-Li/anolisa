@@ -102,10 +102,6 @@ fn request(instance: &SessionInstanceStatus, name: &str) -> SessionPolicyRequest
         valid_until_ms: Some(100),
         file_protection_policy: None,
         coverage_mode: CgroupCoverageMode::FileSyscalls,
-        grants: vec![SessionFileGrant {
-            path: format!("/private/{name}"),
-            permissions: 3,
-        }],
     }
 }
 fn apply(
@@ -173,7 +169,6 @@ fn tightening_failure_blocks_only_the_affected_session() {
     apply(&mut controller, &b).unwrap();
     a.expected_version = 1;
     a.security_version = 2;
-    a.grants.clear();
     controller.kernel_mut().fail_install = true;
     assert_eq!(
         apply(&mut controller, &a).unwrap_err().code,
@@ -391,13 +386,16 @@ fn changed_same_version_and_legacy_wire_fields_are_rejected() {
     let mut req = request(&instance, "a");
     let first = apply(&mut controller, &req).unwrap();
     assert_eq!(first.request, req);
-    req.grants[0].permissions = 7;
+    req.valid_until_ms = Some(200);
     assert_eq!(
         apply(&mut controller, &req).unwrap_err().code,
         "generation_conflict"
     );
     assert_eq!(controller.kernel().installs, 1);
     let value = serde_json::to_value(SessionOperation::Apply(req)).unwrap();
+    let mut legacy_grants = value.clone();
+    legacy_grants["params"]["grants"] = serde_json::json!([]);
+    assert!(serde_json::from_value::<SessionOperation>(legacy_grants).is_err());
     for field in ["root_pid", "assignment_epoch", "identity", "rules_digest"] {
         let mut legacy = value.clone();
         legacy["params"][field] = "legacy".into();

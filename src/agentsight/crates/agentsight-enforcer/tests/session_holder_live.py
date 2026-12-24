@@ -209,19 +209,22 @@ def run(harness_binary, enforcer_binary):
             check('verified_instance_ready', instance['coverage_ready'])
             policy = dict(registration_id=registered['registration_id'], session_key='a',
                           authorization_id=str(uuid.uuid4()), expected_version=0, security_version=1,
-                          valid_until_ms=int(time.time() * 1000) + 60000, coverage_mode='file_syscalls',
-                          grants=[dict(path='/a', permissions=3)])
-            check('policy_ready', session('apply', policy)['coverage_ready'])
+                          valid_until_ms=int(time.time() * 1000) + 60000, coverage_mode='file_syscalls')
+            deny_b = dict(version=1, topology_mode='static_at_apply', targets=[
+                dict(path='/b/file', kind='exact_file', exclusions=[],
+                     protections=dict(read=True, ordinary_write=False, delete=False))])
             control(peer, 'mark', session_key='a')
-            check('own_file_allowed', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
-            check('baseline_deny_wins', control(peer, 'read', path=str(view / 'a/baseline')).get('errno') == 1)
-            check('other_session_file_denied', control(peer, 'read', path=str(view / 'b/file')).get('errno') == 1)
-            policy_b = {**policy, 'session_key': 'b', 'authorization_id': str(uuid.uuid4()),
-                        'grants': [dict(path='/b', permissions=3)]}
+            check('missing_policy_is_not_clear', control(peer, 'read', path=str(view / 'a/file')).get('errno') == errno.EPERM)
+            policy_a = {**policy, 'file_protection_policy': deny_b}
+            check('policy_ready', session('apply', policy_a)['coverage_ready'])
+            check('unmatched_file_allowed', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
+            check('baseline_deny_wins', control(peer, 'read', path=str(view / 'a/baseline')).get('errno') == errno.EPERM)
+            check('session_deny_matches', control(peer, 'read', path=str(view / 'b/file')).get('errno') == errno.EPERM)
+            policy_b = {**policy, 'session_key': 'b', 'authorization_id': str(uuid.uuid4())}
             check('second_session_ready', session('apply', policy_b)['coverage_ready'])
             control(peer, 'mark', session_key='b')
             check('same_thread_can_read_b_after_switch', control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
-            check('same_thread_cannot_read_a_as_b', control(peer, 'read', path=str(view / 'a/file')).get('errno') == 1)
+            check('no_implicit_workspace_isolation', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
             control(peer, 'mark', session_key='a')
             os.kill(first_worker, signal.SIGKILL)
             check('replacement_worker', worker(holder, first_worker) != first_worker)
@@ -233,25 +236,26 @@ def run(harness_binary, enforcer_binary):
                   all('instance_id' not in event and 'runtime_instance_id' not in event for event in events)
                   and any(event['registration_id'] == params['registration_id']
                           and event['authorization_id'] == policy['authorization_id'] for event in events))
-            empty = {**policy, 'expected_version': 1, 'security_version': 2, 'grants': []}
+            empty = {**policy, 'expected_version': 1, 'security_version': 2,
+                     'file_protection_policy': {**deny_b, 'targets': []}}
             cleared = session('apply', empty)
-            check('empty_grants_committed', cleared['state'] == 'enforced' and cleared['policy_committed']
+            check('empty_blacklist_committed', cleared['state'] == 'enforced' and cleared['policy_committed']
                   and cleared['coverage_ready'] and cleared['request'] == empty)
-            check('empty_grants_denies_previously_allowed_file',
-                  control(peer, 'read', path=str(view / 'a/file')).get('errno') == errno.EPERM)
-            check('empty_grants_leaves_unmanaged_file_access',
-                  control(peer, 'read', path=str(view / 'control')).get('value') == 'unrelated')
-            control(peer, 'mark', session_key='b')
-            check('empty_grants_does_not_affect_b', control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
-            control(peer, 'mark', session_key='a')
-            restored = {**policy, 'expected_version': 2, 'security_version': 3}
-            check('restore_commits_new_version', session('apply', restored)['request'] == restored)
-            check('restore_works_with_existing_marker', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
-            check('restoring_does_not_override_baseline',
+            check('clear_removes_session_deny', control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
+            check('clear_keeps_baseline_deny',
                   control(peer, 'read', path=str(view / 'a/baseline')).get('errno') == errno.EPERM)
+            check('clear_leaves_unmanaged_file_access',
+                  control(peer, 'read', path=str(view / 'control')).get('value') == 'unrelated')
+            restored = {**policy_a, 'expected_version': 2, 'security_version': 3}
+            check('reapply_commits_new_version', session('apply', restored)['request'] == restored)
+            check('reapply_restores_deny_with_existing_marker',
+                  control(peer, 'read', path=str(view / 'b/file')).get('errno') == errno.EPERM)
+            control(peer, 'mark', session_key='b')
+            check('reapply_does_not_affect_b', control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
+            control(peer, 'mark', session_key='a')
             session('revoke', dict(authorization_id=policy['authorization_id'], expected_version=1),
                     expected_error='generation_conflict')
-            check('stale_revoke_does_not_remove_restored_access', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
+            check('stale_revoke_does_not_remove_unmatched_access', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
             restrictions = dict(version=1, topology_mode='static_at_apply', targets=[
                 dict(path='/a/limited', kind='directory_tree',
                      protections=dict(read=True, ordinary_write=False, delete=False), exclusions=[
@@ -265,7 +269,7 @@ def run(harness_binary, enforcer_binary):
                      protections=dict(read=True, ordinary_write=True, delete=True)),
             ])
             restricted = {**restored, 'expected_version': 3, 'security_version': 4,
-                          'grants': [dict(path='/a', permissions=7)], 'file_protection_policy': restrictions}
+                          'file_protection_policy': restrictions}
             check('restrictions_committed', session('apply', restricted)['coverage_ready'])
             for relative, allowed in [('limited/blocked', False), ('limited/name', True),
                                       ('limited/pass/allowed', True), ('limited/pass/pinned', False),
@@ -273,8 +277,8 @@ def run(harness_binary, enforcer_binary):
                                       ('baseline', False), ('file', True)]:
                 outcome = control(peer, 'read', path=str(view / 'a' / relative))
                 check('restriction_' + relative, 'value' in outcome if allowed else outcome.get('errno') == errno.EPERM)
-            check('restrictions_do_not_grant_other_session_path',
-                  control(peer, 'read', path=str(view / 'b/file')).get('errno') == errno.EPERM)
+            check('replacement_drops_old_deny',
+                  control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
             pinned = str(view / 'a/limited/pass/pinned')
             for action in ('write', 'unlink'):
                 check('exact_file_denies_' + action, control(peer, action, path=pinned).get('errno') == errno.EPERM)
