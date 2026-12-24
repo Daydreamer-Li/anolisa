@@ -33,7 +33,7 @@ impl NativeSessionKernel {
                     "session instance belongs to another registration",
                 ));
             }
-            return self.complete_registration(existing.status.instance_id);
+            return self.complete_registration(registration_id);
         }
         if self
             .bound_registrations
@@ -163,14 +163,13 @@ impl NativeSessionKernel {
             self.roots.push((proof.cgroup_id, proof.hierarchy));
         }
         let status = SessionInstanceStatus {
-            instance_id: Uuid::new_v4(),
             registration_id,
             instance_key: key,
             coverage_ready: false,
             carrier_abi: SESSION_CARRIER_ABI,
         };
         self.instances.insert(
-            status.instance_id,
+            registration_id,
             Instance {
                 status: status.clone(),
                 proof,
@@ -180,6 +179,6 @@ impl NativeSessionKernel {
                 delegated: false,
             },
         );
-        self.complete_registration(status.instance_id)
+        self.complete_registration(registration_id)
     }
 }

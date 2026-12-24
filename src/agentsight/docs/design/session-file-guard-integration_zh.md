@@ -39,7 +39,7 @@ Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独�
 | 会话操作 | `params` | 内层结果 |
 | --- | --- | --- |
 | `get_capabilities` | 省略 | `capabilities`：`carrier_abi`、`file_syscalls`、`shell_inheritance`、`gaps` |
-| `register_instance` | `registration_id`、`instance_key` | `instance`：`instance_id`、`registration_id`、`instance_key`、`carrier_abi`、`coverage_ready` |
+| `register_instance` | `registration_id`、`instance_key` | `instance`：`registration_id`、`instance_key`、`carrier_abi`、`coverage_ready` |
 | `apply` | 见下表 | `policy`：`request`、`deadline_ns`（有限期限为十进制字符串，随实例有效为 `null`）、`state`、`policy_committed`、`coverage_ready`、`gaps` |
 | `get` | `authorization_id` | `policy` |
 | `list` | `registration_id` | `policies`：该登记所绑定 Runtime 的授权记录，包括终态 |
@@ -57,7 +57,7 @@ Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独�
 | `file_protection_policy` | 可选，复用容器的 `version`、`topology_mode`、`targets` 结构，按会话额外禁止读、普通写或删除。`exact_file` 定位已核验的文件对象，`directory_tree` 支持下面说明的例外。省略表示没有附加禁止规则，不改变 `grants` 的默认拒绝。 |
 | `grants` | 最多 64 项 `{path,permissions}`，路径是已纳管范围内、真实业务视图中的目录。`1` 读、`2` 普通写/创建、`4` 删除/改名，按位组合。空列表不给受管目录权限。通过会话检查也不能覆盖容器基线拒绝。 |
 
-`session.apply` 和 `session.list` 推荐只传 `registration_id` 作为目标。兼容旧客户端时，`apply` 可改传 `runtime_instance_id`（旧名 `instance_id`），`list` 可改传 `instance_id`，但同一请求必须二选一。策略回执的 `request` 保留所选定位方式（旧 `apply.instance_id` 序列化为 `runtime_instance_id`）。实例登记回执和 AW 的 FD 交接仍沿用 `instance_id`。
+`session.apply` 和 `session.list` 只用 `registration_id` 定位目标，不接受旧的 Runtime ID 字段。登记和策略回执也不返回 Runtime ID。审计事件用 `registration_id` 标识所属容器登记，无法关联时为 `null`。SecCore 无须保存或解析 Sight 的内部进程标识。
 
 SecCore 不需要计算授权摘要；Sight 返回完整 `request` 供对账。重试须携带同一份请求。同一版本的授权内容发生变化时，Sight 拒绝覆盖。控制 socket 仅对可信控制端开放，授权 ID 不用于鉴权。
 
@@ -148,7 +148,7 @@ B：在纳管范围内只允许读写 `/workspaces/b`（仍须通过容器基线
 
 可信启动器向 Sight holder 提供已连接的私有 `AF_UNIX/SOCK_SEQPACKET` 启动通道，普通控制 socket 不传 FD。候选入口为 `AGENTSIGHT_SESSION_CONFIG` 和 `AGENTSIGHT_SESSION_BOOTSTRAP_FD`；配置含 `bootstrap_uid` 与 `instances`，每个实例证明含 `instance_key`、cgroup 身份、内核启动 ID、内核 TGID/启动纳秒、PID 命名空间及受管目录。普通客户端不能用自报 PID、宿主路径或 FD 数字替代证明。
 
-Sight 通过 `SCM_RIGHTS` 发送一个真实 Map FD 和 JSON `[3,1024,64,instance_status]`。可信启动器核对目标实例及命名空间，转交给对应 Runtime；接收端确认可写映射后由启动器回传 `{instance_id,carrier_abi,map_id}`，不附带 FD。回执只确认交付；任务仍须等对应的策略就绪。ABI v3 的内存布局不变，但身份编码与 v2 不兼容；不识别 v3 的写表端必须拒绝使用。
+Sight 通过 `SCM_RIGHTS` 发送一个真实 Map FD 和 JSON `[3,1024,64,instance_status]`。可信启动器核对目标实例及命名空间，转交给对应 Runtime；接收端确认可写映射后由启动器回传 `{registration_id,carrier_abi,map_id}`，不附带 FD。交付元数据与 ACK 使用同一个容器登记 ID，不另发进程 UUID；Sight 核对登记、ABI 和 Map ID。此处 JSON 字段变更要求启动器与 Sight 同步升级，线程表 ABI v3 不变。回执只确认交付；任务仍须等对应的策略就绪。ABI v3 的内存布局不变，但身份编码与 v2 不兼容；不识别 v3 的写表端必须拒绝使用。
 
 **Agent 容器不需要 eBPF 权限。** Sight 在有权限的一侧创建带 `BPF_F_MMAPABLE` 的 ARRAY，并把这一张可写的标记表交给可信启动器，由启动器通过私有 Unix socket 将真实 FD 交给对应的 Runtime。Agent 容器无需 `CAP_BPF`、`CAP_SYS_ADMIN` 或打开 `bpf()`；也不挂载 bpffs 或 cgroupfs。规则表、程序、其他实例的标记表和策略控制 socket 不交给 Agent。
 

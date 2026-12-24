@@ -36,19 +36,14 @@ pub trait SessionKernel: Send {
         key: Uuid,
     ) -> Result<SessionInstanceStatus, RemoteError>;
     /// 核验实际实例、载体交付和内核状态。
-    fn instance_ready(&self, instance_id: Uuid) -> bool;
+    fn instance_ready(&self, registration_id: Uuid) -> bool;
     /// 只有内核明确标记退出才返回真，不把未知状态当成销毁。
-    fn instance_destroyed(&self, instance_id: Uuid) -> bool;
+    fn instance_destroyed(&self, registration_id: Uuid) -> bool;
     /// 保留失效记录，使该身份不能退回宽松基线。
-    fn invalidate(
-        &mut self,
-        instance_id: Uuid,
-        request: &SessionPolicyRequest,
-    ) -> Result<(), RemoteError>;
+    fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError>;
     /// 准备对象/规则并提交固定期限；失败后该会话必须保持失效。
     fn install(
         &mut self,
-        instance_id: Uuid,
         request: &SessionPolicyRequest,
         deadline_ns: Option<u64>,
     ) -> Result<(), RemoteError>;
@@ -59,8 +54,6 @@ pub trait SessionKernel: Send {
 }
 
 struct Record {
-    // 保存实际目标，后续撤权与审计不依赖请求使用的字段名。
-    instance_id: Uuid,
     status: SessionPolicyStatus,
     deadline: Option<u64>,
     bytes: usize,
@@ -95,18 +88,13 @@ impl<K: SessionKernel> SessionController<K> {
     }
     /// 容器仍有活跃/失败待处置会话时，不允许撤销其保护范围。
     pub fn depends_on(&self, registration_id: Uuid) -> bool {
-        self.instances
-            .values()
-            .filter(|instance| instance.registration_id == registration_id)
-            .any(|instance| {
-                !self.kernel.instance_destroyed(instance.instance_id)
-                    && self.records.values().any(|record| {
-                        record.instance_id == instance.instance_id
-                            && !matches!(
-                                record.status.state,
-                                SessionPolicyState::Revoked | SessionPolicyState::Expired
-                            )
-                    })
+        !self.kernel.instance_destroyed(registration_id)
+            && self.records.values().any(|record| {
+                record.status.request.registration_id == registration_id
+                    && !matches!(
+                        record.status.state,
+                        SessionPolicyState::Revoked | SessionPolicyState::Expired
+                    )
             })
     }
     /// 执行候选操作；无副作用错误与提交未知错误分别返回。
@@ -145,14 +133,10 @@ impl<K: SessionKernel> SessionController<K> {
                             "instance belongs to another root",
                         ));
                     }
-                    value.coverage_ready = self.kernel.instance_ready(value.instance_id);
+                    value.coverage_ready = self.kernel.instance_ready(registration_id);
                     return Ok(SessionResponse::Instance(value));
                 }
-                if self
-                    .instances
-                    .values()
-                    .any(|item| item.registration_id == registration_id)
-                {
+                if self.instances.contains_key(&registration_id) {
                     return Err(failure(
                         "registration_conflict",
                         "container registration already belongs to a Runtime lifetime",
@@ -165,22 +149,19 @@ impl<K: SessionKernel> SessionController<K> {
                     ));
                 }
                 let value = self.kernel.register(registration_id, instance_key)?;
-                self.instances.insert(value.instance_id, value.clone());
+                self.instances.insert(registration_id, value.clone());
                 Ok(SessionResponse::Instance(value))
             }
             SessionOperation::Apply(request) => self.apply(request).map(SessionResponse::Policy),
             SessionOperation::Get { authorization_id } => {
                 self.status(authorization_id).map(SessionResponse::Policy)
             }
-            SessionOperation::List {
-                registration_id,
-                instance_id,
-            } => {
-                let instance_id = self.resolve_instance(registration_id, instance_id)?;
+            SessionOperation::List { registration_id } => {
+                self.require_instance(registration_id)?;
                 let ids: Vec<_> = self
                     .records
                     .iter()
-                    .filter(|(_, value)| value.instance_id == instance_id)
+                    .filter(|(_, value)| value.status.request.registration_id == registration_id)
                     .map(|(id, _)| *id)
                     .collect();
                 let mut statuses = Vec::with_capacity(ids.len());
@@ -201,7 +182,7 @@ impl<K: SessionKernel> SessionController<K> {
                     return Err(failure("generation_conflict", "stale session revoke"));
                 }
                 let request = record.status.request.clone();
-                self.invalidate(record.instance_id, &request)?;
+                self.invalidate(&request)?;
                 let record = self
                     .records
                     .get_mut(&authorization_id)
@@ -213,40 +194,17 @@ impl<K: SessionKernel> SessionController<K> {
             }
         }
     }
-    fn resolve_instance(
-        &self,
-        registration_id: Option<Uuid>,
-        instance_id: Option<Uuid>,
-    ) -> Result<Uuid, RemoteError> {
-        match (registration_id, instance_id) {
-            (Some(id), None) => {
-                let mut instances = self
-                    .instances
-                    .values()
-                    .filter(|value| value.registration_id == id);
-                let instance = instances
-                    .next()
-                    .ok_or_else(|| failure("not_found", "container registration has no Runtime"))?;
-                if instances.next().is_some() {
-                    return Err(failure(
-                        "registration_conflict",
-                        "container registration has more than one Runtime",
-                    ));
-                }
-                Ok(instance.instance_id)
-            }
-            (None, Some(id)) if self.instances.contains_key(&id) => Ok(id),
-            (None, Some(_)) => Err(failure("not_found", "unknown instance")),
-            _ => Err(failure(
-                "invalid_request",
-                "expected exactly one Runtime selector",
-            )),
-        }
+    fn require_instance(&self, registration_id: Uuid) -> Result<(), RemoteError> {
+        self.instances
+            .get(&registration_id)
+            .map(|_| ())
+            .ok_or_else(|| failure("not_found", "container registration has no Runtime"))
     }
 
     fn apply(&mut self, request: SessionPolicyRequest) -> Result<SessionPolicyStatus, RemoteError> {
-        let instance_id = self.resolve_instance(request.registration_id, request.instance_id)?;
-        if self.kernel.instance_destroyed(instance_id) {
+        let registration_id = request.registration_id;
+        self.require_instance(registration_id)?;
+        if self.kernel.instance_destroyed(registration_id) {
             return Err(failure("target_stale", "session instance was destroyed"));
         }
         if let Some(record) = self.records.get(&request.authorization_id) {
@@ -257,7 +215,7 @@ impl<K: SessionKernel> SessionController<K> {
                     "revoked session is terminal; use a new session key and authorization ID",
                 ));
             }
-            if record.instance_id != instance_id || old.session_key != request.session_key {
+            if old.registration_id != registration_id || old.session_key != request.session_key {
                 return Err(failure(
                     "binding_conflict",
                     "authorization identity cannot change",
@@ -282,7 +240,7 @@ impl<K: SessionKernel> SessionController<K> {
                 ));
             }
             if self.records.values().any(|value| {
-                value.instance_id == instance_id
+                value.status.request.registration_id == registration_id
                     && value.status.request.session_key == request.session_key
             }) {
                 return Err(failure(
@@ -293,7 +251,7 @@ impl<K: SessionKernel> SessionController<K> {
             let count = self
                 .records
                 .values()
-                .filter(|value| value.instance_id == instance_id)
+                .filter(|value| value.status.request.registration_id == registration_id)
                 .count();
             if self.records.len() >= MAX_SESSION_RECORDS || count >= MAX_INSTANCE_SESSIONS {
                 return Err(failure(
@@ -308,7 +266,7 @@ impl<K: SessionKernel> SessionController<K> {
             .digest()
             .map_err(|error| failure("invalid_request", error.to_string()))?;
         for value in self.records.values() {
-            if value.instance_id == instance_id
+            if value.status.request.registration_id == registration_id
                 && value.status.request.session_key != request.session_key
                 && value
                     .status
@@ -321,7 +279,7 @@ impl<K: SessionKernel> SessionController<K> {
                 return Err(failure("binding_conflict", "session encoding collision"));
             }
         }
-        if !self.kernel.instance_ready(instance_id) {
+        if !self.kernel.instance_ready(registration_id) {
             return Err(failure(
                 "unsupported_environment",
                 "instance or delegated carrier not verified",
@@ -349,12 +307,12 @@ impl<K: SessionKernel> SessionController<K> {
                 .get(&request.authorization_id)
                 .map(|value| value.status.request.clone())
             {
-                self.invalidate(instance_id, &old)?;
+                self.invalidate(&old)?;
                 self.mark_blocked(request.authorization_id);
             }
             return Err(failure("capacity_exceeded", "session metadata limit"));
         }
-        self.invalidate(instance_id, &request)?;
+        self.invalidate(&request)?;
         self.mark_blocked(request.authorization_id);
         let id = request.authorization_id;
         let status = SessionPolicyStatus {
@@ -368,7 +326,6 @@ impl<K: SessionKernel> SessionController<K> {
         self.records.insert(
             id,
             Record {
-                instance_id,
                 status,
                 deadline,
                 bytes,
@@ -376,7 +333,7 @@ impl<K: SessionKernel> SessionController<K> {
         );
         self.metadata_bytes = next;
         // 先记录高水位和失效状态；准备/安装失败不会恢复旧宽权限。
-        self.kernel.install(instance_id, &request, deadline)?;
+        self.kernel.install(&request, deadline)?;
         let record = self
             .records
             .get_mut(&id)
@@ -392,30 +349,24 @@ impl<K: SessionKernel> SessionController<K> {
             old.status.coverage_ready = false;
         }
     }
-    fn invalidate(
-        &mut self,
-        instance_id: Uuid,
-        request: &SessionPolicyRequest,
-    ) -> Result<(), RemoteError> {
-        self.kernel
-            .invalidate(instance_id, request)
-            .map_err(|error| {
-                if let Some(old) = self.records.get_mut(&request.authorization_id) {
-                    old.status.state = SessionPolicyState::Degraded;
-                    old.status.coverage_ready = false;
-                    if !old
-                        .status
+    fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError> {
+        self.kernel.invalidate(request).map_err(|error| {
+            if let Some(old) = self.records.get_mut(&request.authorization_id) {
+                old.status.state = SessionPolicyState::Degraded;
+                old.status.coverage_ready = false;
+                if !old
+                    .status
+                    .gaps
+                    .iter()
+                    .any(|gap| gap == "session_revocation_indeterminate")
+                {
+                    old.status
                         .gaps
-                        .iter()
-                        .any(|gap| gap == "session_revocation_indeterminate")
-                    {
-                        old.status
-                            .gaps
-                            .push("session_revocation_indeterminate".into());
-                    }
+                        .push("session_revocation_indeterminate".into());
                 }
-                failure("commit_indeterminate", error.message)
-            })
+            }
+            failure("commit_indeterminate", error.message)
+        })
     }
     fn status(&mut self, id: Uuid) -> Result<SessionPolicyStatus, RemoteError> {
         let now = self.kernel.monotonic_ns()?;
@@ -423,7 +374,8 @@ impl<K: SessionKernel> SessionController<K> {
             .records
             .get_mut(&id)
             .ok_or_else(|| failure("not_found", "unknown authorization"))?;
-        if self.kernel.instance_destroyed(record.instance_id) {
+        let registration_id = record.status.request.registration_id;
+        if self.kernel.instance_destroyed(registration_id) {
             record.status.state = SessionPolicyState::Revoked;
             record.status.policy_committed = false;
             if !record
@@ -443,7 +395,7 @@ impl<K: SessionKernel> SessionController<K> {
             record.status.policy_committed = false;
         }
         record.status.coverage_ready = record.status.state == SessionPolicyState::Enforced
-            && self.kernel.instance_ready(record.instance_id);
+            && self.kernel.instance_ready(registration_id);
         let mut status = record.status.clone();
         if status.state == SessionPolicyState::Enforced && !status.coverage_ready {
             status.state = SessionPolicyState::Degraded;
@@ -462,8 +414,6 @@ pub trait SessionExecution: Send {
         target: CgroupTarget,
         view: std::fs::File,
     ) -> Result<(), RemoteError>;
-    /// 已登记实例的父目标，用于下发前复查其存活状态。
-    fn registration_for_instance(&self, instance_id: Uuid) -> Option<Uuid>;
     /// 会话操作。
     fn execute(&mut self, operation: SessionOperation) -> Result<SessionResponse, RemoteError>;
     /// 活动会话仍依赖父范围。
@@ -479,11 +429,6 @@ impl<K: SessionKernel> SessionExecution for SessionController<K> {
         view: std::fs::File,
     ) -> Result<(), RemoteError> {
         self.kernel.provide_target(target, view)
-    }
-    fn registration_for_instance(&self, instance_id: Uuid) -> Option<Uuid> {
-        self.instances
-            .get(&instance_id)
-            .map(|instance| instance.registration_id)
     }
     fn execute(&mut self, operation: SessionOperation) -> Result<SessionResponse, RemoteError> {
         self.dispatch(operation)

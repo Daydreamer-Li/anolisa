@@ -186,7 +186,9 @@ def run(harness_binary, enforcer_binary):
                         downstream.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)])
                         mapped = json.loads(peer.recv(16384))
                         assert mapped == {'mapped': True}, mapped
-                        launcher.send(json.dumps(dict(instance_id=status['instance_id'], carrier_abi=abi, map_id=map_id)).encode())
+                        assert set(status) == {'registration_id', 'instance_key', 'carrier_abi', 'coverage_ready'}
+                        assert status['registration_id'] == params['registration_id']
+                        launcher.send(json.dumps(dict(registration_id=status['registration_id'], carrier_abi=abi, map_id=map_id)).encode())
                     finally:
                         for fd in fds:
                             os.close(fd)
@@ -198,7 +200,10 @@ def run(harness_binary, enforcer_binary):
                     instance = session('register_instance', params)
                 finally:
                     delivery.result(timeout=5)
-            check('registered_instance_matches_handoff', instance['instance_key'] == proof['instance_key'])
+            check('registered_instance_matches_handoff', instance['instance_key'] == proof['instance_key']
+                  and instance['registration_id'] == params['registration_id'])
+            check('control_registration_has_no_runtime_id', set(instance) ==
+                  {'registration_id', 'instance_key', 'carrier_abi', 'coverage_ready'})
             check('startup_probe_uses_unmanaged_file', control(peer, 'read', path=str(view / 'control')).get('value') == 'unrelated')
             instance = session('register_instance', params)
             check('verified_instance_ready', instance['coverage_ready'])
@@ -222,7 +227,12 @@ def run(harness_binary, enforcer_binary):
             check('replacement_worker', worker(holder, first_worker) != first_worker)
             check('policy_kept', session('get', {'authorization_id': policy['authorization_id']})['coverage_ready'])
             check('denial_kept', control(peer, 'read', path=str(view / 'b/file')).get('errno') == 1)
-            check('audit_kept', bool(session('get_audit', dict(after_sequence=0, limit=64))['events']))
+            events = session('get_audit', dict(after_sequence=0, limit=64))['events']
+            check('audit_kept', bool(events))
+            check('control_audit_uses_registration',
+                  all('instance_id' not in event and 'runtime_instance_id' not in event for event in events)
+                  and any(event['registration_id'] == params['registration_id']
+                          and event['authorization_id'] == policy['authorization_id'] for event in events))
             empty = {**policy, 'expected_version': 1, 'security_version': 2, 'grants': []}
             cleared = session('apply', empty)
             check('empty_grants_committed', cleared['state'] == 'enforced' and cleared['policy_committed']

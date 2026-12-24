@@ -231,10 +231,10 @@ impl NativeSessionKernel {
             .ok_or_else(|| failure("internal_error", format!("missing session map {name}")))
     }
     /// 可信启动器借用已登记实例的专属载体，不暴露其他 Map 或 FD 数字控制操作。
-    pub fn carrier_fd(&self, instance_id: Uuid) -> Result<BorrowedFd<'_>, RemoteError> {
+    pub fn carrier_fd(&self, registration_id: Uuid) -> Result<BorrowedFd<'_>, RemoteError> {
         Ok(self
             .instances
-            .get(&instance_id)
+            .get(&registration_id)
             .ok_or_else(|| failure("not_found", "unknown session instance"))?
             .carrier
             .as_fd())
@@ -242,12 +242,12 @@ impl NativeSessionKernel {
     /// 交接时核对 Map ID；只由可信启动器在接收端验证成功后调用。
     pub fn confirm_delegation(
         &mut self,
-        instance_id: Uuid,
+        registration_id: Uuid,
         map_id: u32,
     ) -> Result<(), RemoteError> {
         let instance = self
             .instances
-            .get_mut(&instance_id)
+            .get_mut(&registration_id)
             .ok_or_else(|| failure("not_found", "unknown session instance"))?;
         if instance.carrier.info().map_err(kernel_error)?.info.id != map_id {
             return Err(failure(
@@ -261,12 +261,12 @@ impl NativeSessionKernel {
     /// 向受信对象通道发送载体附件；普通控制 STREAM 不附带 FD。
     pub fn delegate(
         &self,
-        instance_id: Uuid,
+        registration_id: Uuid,
         channel: &crate::cgroup_object_channel::CgroupObjectChannel,
     ) -> Result<(), RemoteError> {
         let instance = self
             .instances
-            .get(&instance_id)
+            .get(&registration_id)
             .ok_or_else(|| failure("not_found", "unknown session instance"))?;
         let data = serde_json::to_vec(&(
             SESSION_CARRIER_ABI,
@@ -308,14 +308,10 @@ impl NativeSessionKernel {
         }
     }
 
-    fn key(
-        &self,
-        instance_id: Uuid,
-        request: &SessionPolicyRequest,
-    ) -> Result<Vec<u8>, RemoteError> {
+    fn key(&self, request: &SessionPolicyRequest) -> Result<Vec<u8>, RemoteError> {
         let instance = self
             .instances
-            .get(&instance_id)
+            .get(&request.registration_id)
             .ok_or_else(|| failure("not_found", "unknown session instance"))?;
         let mut key = request.session_key.digest().map_err(kernel_error)?.to_vec();
         key.extend(instance.number.to_ne_bytes());
@@ -333,7 +329,7 @@ impl SessionKernel for NativeSessionKernel {
                 .find(|instance| instance.number == raw.instance);
             events.push(SessionAuditEvent {
                 sequence: 0,
-                instance_id: instance.map(|value| value.status.instance_id),
+                registration_id: instance.map(|value| value.status.registration_id),
                 authorization_id: None,
                 session_key: None,
                 identity_digest: raw.identity_digest,
@@ -418,12 +414,8 @@ impl SessionKernel for NativeSessionKernel {
             .and_then(|bytes| word64(&bytes).ok())
             == Some(instance.proof.start_boottime_ns)
     }
-    fn invalidate(
-        &mut self,
-        instance_id: Uuid,
-        request: &SessionPolicyRequest,
-    ) -> Result<(), RemoteError> {
-        let key = self.key(instance_id, request)?;
+    fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError> {
+        let key = self.key(request)?;
         let mut value = request.security_version.to_ne_bytes().to_vec();
         value.extend(0_u64.to_ne_bytes());
         value.resize(48, 0);
@@ -433,13 +425,13 @@ impl SessionKernel for NativeSessionKernel {
     }
     fn install(
         &mut self,
-        instance_id: Uuid,
         request: &SessionPolicyRequest,
         deadline: Option<u64>,
     ) -> Result<(), RemoteError> {
+        let registration_id = request.registration_id;
         let instance = self
             .instances
-            .get(&instance_id)
+            .get(&registration_id)
             .ok_or_else(|| failure("not_found", "unknown instance"))?;
         let target = self
             .targets
@@ -467,7 +459,7 @@ impl SessionKernel for NativeSessionKernel {
         }
         let identity_list =
             inspect_file_objects(&files.iter().collect::<Vec<_>>()).map_err(kernel_error)?;
-        let auth = self.key(instance_id, request)?;
+        let auth = self.key(request)?;
         let mut prefix = auth.clone();
         prefix.extend(request.security_version.to_ne_bytes());
         let mut masks = [0_u64; 3];
@@ -569,7 +561,7 @@ impl SessionKernel for NativeSessionKernel {
         }
         let instance = self
             .instances
-            .get_mut(&instance_id)
+            .get_mut(&registration_id)
             .ok_or_else(|| failure("not_found", "unknown instance"))?;
         self.retained_files += files.len();
         // 先保留真实引用；写入部分规则后失败也不能释放其对象。

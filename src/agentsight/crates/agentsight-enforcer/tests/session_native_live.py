@@ -317,11 +317,13 @@ def verify(binary):
                      'start_boottime_ns': inspected['start'], 'pid_namespace_inode': metadata['namespace'],
                      'pid_namespace_level': 1, 'managed_directories': ['/a', '/b']}
             call({'fixture': 'configure', 'proof': proof})
-            instance = call({'command': 'register_instance', 'params': {'registration_id': target['registration_id'], 'instance_key': key}})['data']
+            params = {'registration_id': target['registration_id'], 'instance_key': key}
+            call({'command': 'register_instance', 'params': params})
             conn.send(json.dumps({'action': 'receive'}).encode())
-            call({'fixture': 'delegate', 'instance_id': instance['instance_id'], 'socket': str(actor_path / 'carrier.sock')})
+            registration_id = target['registration_id']
+            call({'fixture': 'delegate', 'registration_id': registration_id, 'socket': str(actor_path / 'carrier.sock')})
             received = json.loads(conn.recv(16384))
-            call({'fixture': 'confirm', 'instance_id': instance['instance_id'], 'map_id': received['map_id']})
+            call({'fixture': 'confirm', 'registration_id': registration_id, 'map_id': received['map_id']})
             observed = control(conn, 'read', path=str(view / 'control'))
             record('unrelated_access_before_session', observed, observed.get('value') == 'unrelated')
             instance = call({'command': 'register_instance', 'params': {'registration_id': target['registration_id'], 'instance_key': key}})['data']

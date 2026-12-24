@@ -77,16 +77,8 @@ impl SessionLifetime {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionPolicyRequest {
-    /// 单 Runtime 模式下首选的容器登记句柄。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub registration_id: Option<Uuid>,
-    /// 旧客户端的显式 Runtime 句柄；不得与容器登记句柄同时传递。
-    #[serde(
-        rename = "runtime_instance_id",
-        alias = "instance_id",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub instance_id: Option<Uuid>,
+    /// 单 Runtime 的容器登记句柄。
+    pub registration_id: Uuid,
     /// The immutable key shared by dispatch and policy submission.
     pub session_key: SessionKey,
     /// 同一身份的稳定授权 ID，不跨实例/身份复用。
@@ -112,8 +104,7 @@ pub struct SessionPolicyRequest {
 impl SessionPolicyRequest {
     /// 仅校验类型与内容，不代表真实对象和内核执行已就绪。
     pub fn validate(&self) -> Result<(), CgroupControlError> {
-        validate_runtime_selector(self.registration_id, self.instance_id)?;
-        ids(&[self.authorization_id])?;
+        ids(&[self.registration_id, self.authorization_id])?;
         self.session_key.validate()?;
         match (self.lifetime, self.valid_until_ms) {
             (SessionLifetime::Deadline, Some(until)) if until > 0 => {}
@@ -193,11 +184,7 @@ pub enum SessionOperation {
     /// 有界返回实例的全部会话状态，不静默截断。
     List {
         /// 单 Runtime 的容器登记句柄。
-        #[serde(skip_serializing_if = "Option::is_none")]
-        registration_id: Option<Uuid>,
-        /// 旧客户端直接指定实例的兼容入口。
-        #[serde(skip_serializing_if = "Option::is_none")]
-        instance_id: Option<Uuid>,
+        registration_id: Uuid,
     },
     /// 失效后仍保留身份，不退回无会话基线。
     Revoke {
@@ -224,10 +211,7 @@ impl SessionOperation {
             } => ids(&[*registration_id, *instance_key]),
             Self::Apply(request) => request.validate(),
             Self::Get { authorization_id } => ids(&[*authorization_id]),
-            Self::List {
-                registration_id,
-                instance_id,
-            } => validate_runtime_selector(*registration_id, *instance_id),
+            Self::List { registration_id } => ids(&[*registration_id]),
             Self::Revoke {
                 authorization_id,
                 expected_version,
@@ -290,12 +274,10 @@ pub struct SessionPolicyStatus {
     pub gaps: Vec<String>,
 }
 
-/// Sight 签发的实例句柄；对象键不是调用者自报的内核身份。
+/// Readiness of the Runtime bound to the container registration.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionInstanceStatus {
-    /// Sight 实例 ID。
-    pub instance_id: Uuid,
     /// 父容器登记。
     pub registration_id: Uuid,
     /// 可信对象键。
@@ -312,8 +294,8 @@ pub struct SessionInstanceStatus {
 pub struct SessionAuditEvent {
     /// 持有者生命期内递增序号。
     pub sequence: u64,
-    /// 已核验的实例；未知时为空。
-    pub instance_id: Option<Uuid>,
+    /// Container registration of the verified Runtime, if known.
+    pub registration_id: Option<Uuid>,
     /// 对应稳定授权；未安装的身份没有授权 ID。
     pub authorization_id: Option<Uuid>,
     /// 原始业务身份；缺少可靠关联时为空。
@@ -370,18 +352,6 @@ pub enum SessionResponse {
     Policies(Vec<SessionPolicyStatus>),
     /// 有界拒绝审计页。
     Audit(SessionAuditPage),
-}
-
-fn validate_runtime_selector(
-    registration_id: Option<Uuid>,
-    instance_id: Option<Uuid>,
-) -> Result<(), CgroupControlError> {
-    match (registration_id, instance_id) {
-        (Some(id), None) | (None, Some(id)) => ids(&[id]),
-        _ => Err(invalid(
-            "specify exactly one registration_id or runtime instance ID",
-        )),
-    }
 }
 
 fn ids(values: &[Uuid]) -> Result<(), CgroupControlError> {

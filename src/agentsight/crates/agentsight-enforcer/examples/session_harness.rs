@@ -77,7 +77,7 @@ fn command(
             Ok(Value::Null)
         }
         Some("delegate") => {
-            let id = serde_json::from_value(value["instance_id"].clone())?;
+            let id = serde_json::from_value(value["registration_id"].clone())?;
             let path = value["socket"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("socket required"))?;
@@ -88,7 +88,7 @@ fn command(
             Ok(Value::Null)
         }
         Some("confirm") => {
-            let id = serde_json::from_value(value["instance_id"].clone())?;
+            let id = serde_json::from_value(value["registration_id"].clone())?;
             let map_id = u32::try_from(
                 value["map_id"]
                     .as_u64()

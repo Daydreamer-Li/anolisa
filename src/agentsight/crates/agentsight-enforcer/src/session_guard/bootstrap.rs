@@ -22,7 +22,7 @@ struct Deployment {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Acknowledgement {
-    instance_id: Uuid,
+    registration_id: Uuid,
     carrier_abi: u32,
     map_id: u32,
 }
@@ -122,7 +122,7 @@ impl NativeSessionKernel {
                 ));
             }
             let ack: Acknowledgement = serde_json::from_slice(&bytes).map_err(kernel_error)?;
-            if ack.instance_id != id || ack.carrier_abi != SESSION_CARRIER_ABI {
+            if ack.registration_id != id || ack.carrier_abi != SESSION_CARRIER_ABI {
                 return Err(failure(
                     "registration_conflict",
                     "carrier acknowledgement instance or ABI mismatch",

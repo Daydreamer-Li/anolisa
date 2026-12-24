@@ -30,7 +30,6 @@ impl SessionKernel for Kernel {
         key: Uuid,
     ) -> Result<SessionInstanceStatus, RemoteError> {
         Ok(SessionInstanceStatus {
-            instance_id: Uuid::new_v4(),
             registration_id,
             instance_key: key,
             coverage_ready: self.ready,
@@ -43,7 +42,7 @@ impl SessionKernel for Kernel {
     fn instance_destroyed(&self, _: Uuid) -> bool {
         self.destroyed
     }
-    fn invalidate(&mut self, _: Uuid, request: &SessionPolicyRequest) -> Result<(), RemoteError> {
+    fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError> {
         if self.fail_invalidate {
             return Err(err("internal_error"));
         }
@@ -52,7 +51,6 @@ impl SessionKernel for Kernel {
     }
     fn install(
         &mut self,
-        _: Uuid,
         request: &SessionPolicyRequest,
         _deadline: Option<u64>,
     ) -> Result<(), RemoteError> {
@@ -95,8 +93,7 @@ fn setup() -> (SessionController<Kernel>, SessionInstanceStatus) {
 }
 fn request(instance: &SessionInstanceStatus, name: &str) -> SessionPolicyRequest {
     SessionPolicyRequest {
-        registration_id: Some(instance.registration_id),
-        instance_id: None,
+        registration_id: instance.registration_id,
         session_key: SessionKey(name.into()),
         authorization_id: Uuid::new_v4(),
         expected_version: 0,
@@ -368,7 +365,7 @@ fn registration_cannot_be_rebound_even_after_runtime_exit() {
 fn unknown_instance_is_rejected_before_mutation() {
     let (mut controller, instance) = setup();
     let mut req = request(&instance, "a");
-    req.registration_id = Some(Uuid::new_v4());
+    req.registration_id = Uuid::new_v4();
     assert_eq!(apply(&mut controller, &req).unwrap_err().code, "not_found");
     assert!(controller.kernel().invalidated.is_empty());
 }
@@ -408,43 +405,49 @@ fn changed_same_version_and_legacy_wire_fields_are_rejected() {
     }
 }
 #[test]
-fn apply_uses_runtime_instance_id_and_accepts_legacy_name() {
+fn apply_and_list_require_registration_and_reject_runtime_ids() {
     let (_, instance) = setup();
-    let req = request(&instance, "a");
-    let mut body = serde_json::to_value(SessionOperation::Apply(req.clone())).unwrap();
-    assert_eq!(
-        body["params"]["registration_id"],
-        instance.registration_id.to_string()
-    );
-    assert!(body["params"].get("runtime_instance_id").is_none());
-    body["params"]["runtime_instance_id"] = instance.instance_id.to_string().into();
-    assert!(
-        serde_json::from_value::<SessionOperation>(body.clone())
+    for operation in [
+        SessionOperation::Apply(request(&instance, "a")),
+        SessionOperation::List {
+            registration_id: instance.registration_id,
+        },
+    ] {
+        let body = serde_json::to_value(operation.clone()).unwrap();
+        assert_eq!(
+            body["params"]["registration_id"],
+            instance.registration_id.to_string()
+        );
+        assert_eq!(
+            serde_json::from_value::<SessionOperation>(body.clone()).unwrap(),
+            operation
+        );
+        for field in ["instance_id", "runtime_instance_id"] {
+            let mut legacy = body.clone();
+            assert!(legacy["params"].get(field).is_none());
+            legacy["params"][field] = Uuid::new_v4().to_string().into();
+            assert!(serde_json::from_value::<SessionOperation>(legacy.clone()).is_err());
+            legacy["params"]
+                .as_object_mut()
+                .unwrap()
+                .remove("registration_id");
+            assert!(serde_json::from_value::<SessionOperation>(legacy).is_err());
+        }
+        let mut missing = body.clone();
+        missing["params"]
+            .as_object_mut()
             .unwrap()
-            .validate()
-            .is_err()
-    );
-    let params = body["params"].as_object_mut().unwrap();
-    params.remove("registration_id");
-    let id = params.remove("runtime_instance_id").unwrap();
-    assert!(
-        serde_json::from_value::<SessionOperation>(body.clone())
-            .unwrap()
-            .validate()
-            .is_err()
-    );
-    body["params"]["instance_id"] = id.clone();
-    let from_legacy = serde_json::from_value::<SessionOperation>(body.clone()).unwrap();
-    assert_eq!(
-        from_legacy,
-        SessionOperation::Apply(SessionPolicyRequest {
-            registration_id: None,
-            instance_id: Some(instance.instance_id),
-            ..req
-        })
-    );
-    body["params"]["runtime_instance_id"] = id;
-    assert!(serde_json::from_value::<SessionOperation>(body).is_err());
+            .remove("registration_id");
+        assert!(serde_json::from_value::<SessionOperation>(missing).is_err());
+        let mut nil = body;
+        nil["params"]["registration_id"] = Uuid::nil().to_string().into();
+        assert!(
+            serde_json::from_value::<SessionOperation>(nil)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
 }
 
 #[test]
@@ -472,8 +475,7 @@ fn bounded_records_never_evict_live_authorizations() {
     );
     let SessionResponse::Policies(statuses) = controller
         .dispatch(SessionOperation::List {
-            registration_id: Some(instance.registration_id),
-            instance_id: None,
+            registration_id: instance.registration_id,
         })
         .unwrap()
     else {

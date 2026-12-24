@@ -170,14 +170,7 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
                 sessions.provide_target(target, view)?;
             }
             SessionOperation::Apply(request) => {
-                let id = request
-                    .registration_id
-                    .or_else(|| {
-                        request
-                            .instance_id
-                            .and_then(|id| sessions.registration_for_instance(id))
-                    })
-                    .ok_or_else(|| failure("not_found", "unknown session instance"))?;
+                let id = request.registration_id;
                 if !self.targets.contains_key(&id) {
                     return Err(failure(
                         "target_stale",
