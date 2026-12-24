@@ -41,6 +41,8 @@ pub trait SessionKernel: Send {
     fn instance_destroyed(&self, registration_id: Uuid) -> bool;
     /// 保留失效记录，使该身份不能退回宽松基线。
     fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError>;
+    /// 不能记录阻断状态时，停止该 Runtime 的无记录缺省放行。
+    fn disable_default_access(&self, registration_id: Uuid) -> Result<(), RemoteError>;
     /// 准备对象/规则并提交固定期限；失败后该会话必须保持失效。
     fn install(
         &mut self,
@@ -152,13 +154,6 @@ impl<K: SessionKernel> SessionController<K> {
                 self.instances.insert(registration_id, value.clone());
                 Ok(SessionResponse::Instance(value))
             }
-            SessionOperation::AdmitUnconfigured {
-                registration_id,
-                session_key,
-                authorization_id,
-            } => self
-                .admit_unconfigured(registration_id, session_key, authorization_id)
-                .map(SessionResponse::Policy),
             SessionOperation::Apply(request) => self.apply(request).map(SessionResponse::Policy),
             SessionOperation::Get { authorization_id } => {
                 self.status(authorization_id).map(SessionResponse::Policy)
@@ -206,37 +201,6 @@ impl<K: SessionKernel> SessionController<K> {
             .get(&registration_id)
             .map(|_| ())
             .ok_or_else(|| failure("not_found", "container registration has no Runtime"))
-    }
-
-    fn admit_unconfigured(
-        &mut self,
-        registration_id: Uuid,
-        session_key: SessionKey,
-        authorization_id: Uuid,
-    ) -> Result<SessionPolicyStatus, RemoteError> {
-        if let Some(record) = self.records.get(&authorization_id) {
-            if record.status.request.registration_id != registration_id
-                || record.status.request.session_key != session_key
-            {
-                return Err(failure(
-                    "binding_conflict",
-                    "authorization identity cannot change",
-                ));
-            }
-            // A late admission must report, not replace, a newer or terminal policy.
-            return self.status(authorization_id);
-        }
-        self.apply(SessionPolicyRequest {
-            registration_id,
-            session_key,
-            authorization_id,
-            expected_version: 0,
-            security_version: 1,
-            lifetime: SessionLifetime::Instance,
-            valid_until_ms: None,
-            file_protection_policy: None,
-            coverage_mode: CgroupCoverageMode::FileSyscalls,
-        })
     }
 
     fn apply(&mut self, request: SessionPolicyRequest) -> Result<SessionPolicyStatus, RemoteError> {
@@ -292,6 +256,7 @@ impl<K: SessionKernel> SessionController<K> {
                 .filter(|value| value.status.request.registration_id == registration_id)
                 .count();
             if self.records.len() >= MAX_SESSION_RECORDS || count >= MAX_INSTANCE_SESSIONS {
+                self.disable_default_access(registration_id)?;
                 return Err(failure(
                     "capacity_exceeded",
                     "retained session record limit",
@@ -347,6 +312,8 @@ impl<K: SessionKernel> SessionController<K> {
             {
                 self.invalidate(&old)?;
                 self.mark_blocked(request.authorization_id);
+            } else {
+                self.disable_default_access(registration_id)?;
             }
             return Err(failure("capacity_exceeded", "session metadata limit"));
         }
@@ -387,8 +354,19 @@ impl<K: SessionKernel> SessionController<K> {
             old.status.coverage_ready = false;
         }
     }
+    fn disable_default_access(&self, registration_id: Uuid) -> Result<(), RemoteError> {
+        self.kernel
+            .disable_default_access(registration_id)
+            .map_err(|error| {
+                failure(
+                    "commit_indeterminate",
+                    format!("could not disable missing-policy access: {}", error.message),
+                )
+            })
+    }
     fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError> {
         self.kernel.invalidate(request).map_err(|error| {
+            let fallback = self.disable_default_access(request.registration_id);
             if let Some(old) = self.records.get_mut(&request.authorization_id) {
                 old.status.state = SessionPolicyState::Degraded;
                 old.status.coverage_ready = false;
@@ -403,7 +381,11 @@ impl<K: SessionKernel> SessionController<K> {
                         .push("session_revocation_indeterminate".into());
                 }
             }
-            failure("commit_indeterminate", error.message)
+            let message = match fallback {
+                Ok(()) => error.message,
+                Err(fallback) => format!("{}; {}", error.message, fallback.message),
+            };
+            failure("commit_indeterminate", message)
         })
     }
     fn status(&mut self, id: Uuid) -> Result<SessionPolicyStatus, RemoteError> {

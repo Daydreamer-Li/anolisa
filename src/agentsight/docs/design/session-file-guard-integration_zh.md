@@ -20,7 +20,7 @@ Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独�
 
 | 参与方 | 对接职责 |
 | --- | --- |
-| AgentCore / Runtime | 每次创建会话时从可信侧生成唯一且不复用的 `session_key`（可用 UUID），同时交给 SecCore 和任务派发。排队或恢复的旧任务保留原值；同名会话重建时生成新值。Runtime 在首次私有访问前等待授权就绪并确认写表成功。 |
+| AgentCore / Runtime | 每次创建会话时从可信侧生成唯一且不复用的 `session_key`（可用 UUID），同时交给 SecCore 和任务派发。排队或恢复的旧任务保留原值；同名会话重建时生成新值。Runtime 在首次受管目录访问前确认登记、交付和写标成功；若业务要求某条 Session 策略先行生效，还须等待该策略就绪。 |
 | SecCore | 按已登记实例和原始身份下发、更新、查询及撤销权限；向平台传递可对账的状态。不持有线程表或长期托管文件 FD。 |
 | Sight Enforcer | 核验目标与文件视图、建表并持有、核验交付、安装和执行授权、记录拒绝事件。 |
 | 可信启动器 / Adapter | 核对实例、命名空间和目标接收者，交付真实 Map FD，再返回接收确认。只转交，不另建一张 Map。 |
@@ -40,7 +40,6 @@ Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独�
 | --- | --- | --- |
 | `get_capabilities` | 省略 | `capabilities`：`carrier_abi`、`file_syscalls`、`shell_inheritance`、`gaps` |
 | `register_instance` | `registration_id`、`instance_key` | `instance`：`registration_id`、`instance_key`、`carrier_abi`、`coverage_ready` |
-| `admit_unconfigured` | `registration_id`、`session_key`、`authorization_id` | `policy`：首次确认无策略时安装空黑名单；已有记录则仅返回实际状态 |
 | `apply` | 见下表 | `policy`：`request`、`deadline_ns`（有限期限为十进制字符串，随实例有效为 `null`）、`state`、`policy_committed`、`coverage_ready`、`gaps` |
 | `get` | `authorization_id` | `policy` |
 | `list` | `registration_id` | `policies`：该登记所绑定 Runtime 的授权记录，包括终态 |
@@ -57,26 +56,24 @@ Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独�
 | `coverage_mode` | 只接受显式 `file_syscalls`，不自动降级 `full`。 |
 | `file_protection_policy` | 可选，复用容器的 `version`、`topology_mode`、`targets` 结构，按会话禁止读、普通写或删除。`exact_file` 定位已核验的文件对象，`directory_tree` 支持例外。一次 Apply 完整替换黑名单；省略此字段或传 `targets: []` 都表示空黑名单。 |
 
-**此分支只支持纯黑名单。** 已就绪会话在受管目录内，任一层命中禁止规则即拒绝；未命中时仍须通过 Linux 原有权限。未标记、未提交策略、更新失败、已撤销或已过期不等于空黑名单，在受管目录内拒绝访问。受管目录是配置信任的策略范围，不是按会话划分的私有目录。旧版携带 `grants` 的请求会被拒绝，SecCore 不应直接重试旧载荷。
+**此分支只支持纯黑名单。** 有效标记的会话在受管目录内，任一层命中禁止规则即拒绝；未命中仍须通过 Linux 原有权限。未标记、标记异常、Runtime 生命周期失效，以及已经记录的策略安装失败、撤销或过期，都不按无策略放行。受管目录不是按会话划分的私有目录。旧版携带 `grants` 的请求会被拒绝。
 
 `session.apply` 和 `session.list` 只用 `registration_id` 定位目标，不接受旧的 Runtime ID 字段。登记和策略回执也不返回 Runtime ID。审计事件用 `registration_id` 标识所属容器登记，无法关联时为 `null`。SecCore 无须保存或解析 Sight 的内部进程标识。
 
 SecCore 不需要计算授权摘要；Sight 返回完整 `request` 供对账。重试须携带同一份请求。同一版本的授权内容发生变化时，Sight 拒绝覆盖。控制 socket 仅对可信控制端开放，授权 ID 不用于鉴权。
 
-### 启动从未配置策略的会话
+### 无策略会话与首次提交
 
-SecCore 不需要为了每次会话创建或结束而主动下发策略。可信启动编排应在首次受管目录访问前，根据权威策略源确认该会话是否有策略：有策略时等待 `session.apply` 返回就绪；只有确认无策略时，才经同一受保护的控制 socket 调用 `session.admit_unconfigured`。普通 Agent 不能调用此入口；策略源不可用、结论未确认或已有策略待安装时，可信启动编排也不得用此入口代替策略下发。启动编排须与策略写入方对齐启动和策略变更的顺序；Sight 无法判断尚未送达的策略，不会在内核查不到策略时自动放行。
+Runtime 登记且 FD 交付确认后，有效会话标记查不到策略记录时，仅受 Cgroup 基线和 Linux 权限约束。不调用 `admit_unconfigured`，也不用下发空黑名单或预留策略版本。SecCore 只在确有策略要提交时调用 `session.apply`；新会话首次提交仍传 `expected_version=0`。
 
-首次准入使用 `registration_id`、`session_key` 和与 SecCore 共享的稳定 `authorization_id`，并要求 Runtime 已登记、就绪。Sight 通过现有安装链路提交空黑名单，回执的 `security_version` 为 `1`，有效期随实例。只有 `state=enforced`、`policy_committed=true`、`coverage_ready=true` 才可派发任务，容器禁止规则和 Linux 权限仍然生效。
-
-重复确认同一会话只读回现有状态，不覆盖已经提交的黑名单、不恢复安装失败、过期或撤销的记录。身份不匹配时拒绝。SecCore 后续为该会话配置黑名单，应按同一 `authorization_id` 查询当前版本；若仍是首次准入的版本 `1`，就传 `expected_version=1` 和更高的 `security_version`。此候选分支实现 Sight 入口和本地夹具，真实启动编排仍需接入策略来源及上述确认流程，不需要改 AW 标记表 ABI。
+Session 黑名单以 Sight 在内核成功提交为生效点。SecCore 已配置但还没送达的第一份策略，此时不会限制访问；若业务必须在策略生效后才执行，应等 `state=enforced`、`policy_committed=true`、`coverage_ready=true`。Sight 进入安装阶段时先写入阻断状态；失败后该记录继续拒绝，不能当成无策略。协议或版本校验拒绝的请求不进入安装阶段。若容量耗尽或无法写入阻断记录，Sight 会尝试关闭该 Runtime 的无记录放行，不移除已有策略；关闭结果不确定时返回 `commit_indeterminate`，不要继续派发受影响的任务。
 
 ### A、B 两个会话如何下发
 
 1. **不挂载 cgroupfs，也不传递 cgroup 目录 FD。** 部署侧给 Sight 配置可信 Pod 和业务文件视图（`observed_kubernetes`），SecCore 用 `register_observed_cgroup_target` 登记同一 Pod 内的 cgroup v1 memory 容器根。按需要安装一份容器基线，再用返回的 `registration_id` 登记共享的 Runtime 实例。目标身份须由 Sight 在内核核验；核验失败不回退目录登记。业务文件视图独立于 cgroupfs，仍须由部署侧提供。
 
    启动器确认接收 Map 后，由 Runtime 访问允许的非私有文件，供内核观察实例；用同一组参数重试 `register_instance`，等实例的 `coverage_ready=true`。Sight 下发会话授权前会复核父登记；父登记已释放或目标已换代时拒绝。
-2. SecCore 为 A、B 分别发送下列两条请求。示例假设 `/workspaces/a` 和 `/workspaces/b` 均已在可信实例配置中纳管，目录与实例 ID 都是示例值。发送时每条请求压成一行并以换行结束；示例的固定期限不是部署建议。
+2. SecCore 为 A 下发禁止规则；B 无策略时可不下发。下面的 B 请求仅演示如何显式提交空黑名单。示例假设 `/workspaces/a` 和 `/workspaces/b` 均已在可信实例配置中纳管，目录与实例 ID 都是示例值。发送时每条请求压成一行并以换行结束；示例的固定期限不是部署建议。
 
 A：策略随实例有效，禁止读 `/workspaces/a/private.txt`；其他访问不新增会话限制。
 
@@ -156,7 +153,7 @@ B：提交空黑名单，仍受容器基线和 Linux 权限约束。A 的禁止�
 
 可信启动器向 Sight holder 提供已连接的私有 `AF_UNIX/SOCK_SEQPACKET` 启动通道，普通控制 socket 不传 FD。候选入口为 `AGENTSIGHT_SESSION_CONFIG` 和 `AGENTSIGHT_SESSION_BOOTSTRAP_FD`；配置含 `bootstrap_uid` 与 `instances`，每个实例证明含 `instance_key`、cgroup 身份、内核启动 ID、内核 TGID/启动纳秒、PID 命名空间及受管目录。普通客户端不能用自报 PID、宿主路径或 FD 数字替代证明。
 
-Sight 通过 `SCM_RIGHTS` 发送一个真实 Map FD 和 JSON `[3,1024,64,instance_status]`。可信启动器核对目标实例及命名空间，转交给对应 Runtime；接收端确认可写映射后由启动器回传 `{registration_id,carrier_abi,map_id}`，不附带 FD。交付元数据与 ACK 使用同一个容器登记 ID，不另发进程 UUID；Sight 核对登记、ABI 和 Map ID。此处 JSON 字段变更要求启动器与 Sight 同步升级，线程表 ABI v3 不变。回执只确认交付；任务仍须等对应的策略就绪。ABI v3 的内存布局不变，但身份编码与 v2 不兼容；不识别 v3 的写表端必须拒绝使用。
+Sight 通过 `SCM_RIGHTS` 发送一个真实 Map FD 和 JSON `[3,1024,64,instance_status]`。可信启动器核对目标实例及命名空间，转交给对应 Runtime；接收端确认可写映射后由启动器回传 `{registration_id,carrier_abi,map_id}`，不附带 FD。交付元数据与 ACK 使用同一个容器登记 ID，不另发进程 UUID；Sight 核对登记、ABI 和 Map ID。此处 JSON 字段变更要求启动器与 Sight 同步升级，线程表 ABI v3 不变。回执只确认交付，不代表任何 Session 策略已生效。ABI v3 的内存布局不变，但身份编码与 v2 不兼容；不识别 v3 的写表端必须拒绝使用。
 
 **Agent 容器不需要 eBPF 权限。** Sight 在有权限的一侧创建带 `BPF_F_MMAPABLE` 的 ARRAY，并把这一张可写的标记表交给可信启动器，由启动器通过私有 Unix socket 将真实 FD 交给对应的 Runtime。Agent 容器无需 `CAP_BPF`、`CAP_SYS_ADMIN` 或打开 `bpf()`；也不挂载 bpffs 或 cgroupfs。规则表、程序、其他实例的标记表和策略控制 socket 不交给 Agent。
 
@@ -193,7 +190,7 @@ python3.11 crates/agentsight-enforcer/tests/session_holder_live.py "$CARGO_TARGE
 
 ## 已验证与请评估的边界
 
-- **已本地验证**：Linux 5.10 x86_64 / cgroup v1。在 Sight 持有进程不挂载 cgroupfs、模拟 Agent 为非 root 且 `bpf()` 被 seccomp 拒绝时，holder 夹具通过实际控制 socket 验证了目标登记、FD 交付、共享映射写标、A/B 同线程切换、容器基线优先、worker 更换后持续执行和审计、未提交策略不等于空黑名单、A/B 没有隐式目录隔离、用空黑名单清除会话级禁止但保留容器级禁止、用更高版本重新下发黑名单且不影响另一个会话、拒绝迟到的撤销请求、真正撤销后拒绝重授，以及父登记释放后拒绝新下发。本地还验证了精确文件的读、写、删除拒绝，目录例外不覆盖其他规则，受限制的文件不能通过改名移入例外子树；主线程先退出时其他线程仍可访问，最后一个线程退出后仍存活的后代失权，随后允许解除父范围。另用内核组件夹具回归同号线程、线程池、Shell 后代、漏标/半写及有限期限到期。
+- **已本地验证**：Linux 5.10 x86_64 / cgroup v1。在 Sight 持有进程不挂载 cgroupfs、模拟 Agent 为非 root 且 `bpf()` 被 seccomp 拒绝时，holder 夹具通过实际控制 socket 验证了目标登记、FD 交付、共享映射写标、A/B 同线程切换、容器基线优先、worker 更换后持续执行和审计、有效标记的无策略会话无需准入且仍受容器基线约束、首次安装失败仍拒绝、A/B 没有隐式目录隔离、用空黑名单清除会话级禁止但保留容器级禁止、用更高版本重新下发黑名单且不影响另一个会话、拒绝迟到的撤销请求、真正撤销后拒绝重授，以及父登记释放后拒绝新下发。本地还验证了精确文件的读、写、删除拒绝，目录例外不覆盖其他规则，受限制的文件不能通过改名移入例外子树；主线程先退出时其他线程仍可访问，最后一个线程退出后仍存活的后代失权，随后允许解除父范围。另用内核组件夹具回归同号线程、线程池、Shell 后代、漏标/半写及有限期限到期。
 - **请 AW 和平台确认**：由可信派发侧生成不复用的 `session_key`，AW 按 ABI v3 在实际 I/O 线程使用原值打标。确认首次初始化、线程池、异步任务和异常清理的接入点，以及启动器 FD 交付和首个任务的就绪通知。
 - **请 SecCore 评估**：登记、版本和撤权对账，以及空黑名单的提交时机。已纳管路径缺少有效会话状态时拒绝；范围外不应用会话规则，仍受容器基线与 Linux 权限约束。受管目录配置固定，不自动热接入新 Runtime 证明，不承诺无限历史或自动回收。
 - **尚未验证或不在本阶段**：真实 AW/SecCore 产品链路、目标 ACS 文件钩子生效、全部异步/外部服务、完整已有 mmap 防护、整个 holder/sidecar 退出恢复。旧 FD 可写不等于新执行器仍读该表；holder 丢失后需由平台先停止受影响任务，重新登记和交付再开放。本方案信任 Runtime 和 AW，不防御同进程任意代码篡改线程表，也不保证同进程共享内存或已读数据隔离。生产开关保持关闭，直到真实联调验收。

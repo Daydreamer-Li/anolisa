@@ -136,15 +136,6 @@ pub enum SessionOperation {
         /// 由可信启动器配置的实例对象键。
         instance_key: Uuid,
     },
-    /// Initialize an empty blacklist only after the trusted caller confirms no policy exists.
-    AdmitUnconfigured {
-        /// Registration of the Runtime chosen by trusted dispatch.
-        registration_id: Uuid,
-        /// Immutable key for this session lifetime.
-        session_key: SessionKey,
-        /// Stable ID shared with the policy writer.
-        authorization_id: Uuid,
-    },
     /// 安装或完整替换单会话授权。
     Apply(SessionPolicyRequest),
     /// 有界拒绝审计分页，不表示全部允许操作或永久历史。
@@ -187,14 +178,6 @@ impl SessionOperation {
                 registration_id,
                 instance_key,
             } => ids(&[*registration_id, *instance_key]),
-            Self::AdmitUnconfigured {
-                registration_id,
-                session_key,
-                authorization_id,
-            } => {
-                ids(&[*registration_id, *authorization_id])?;
-                session_key.validate()
-            }
             Self::Apply(request) => request.validate(),
             Self::Get { authorization_id } => ids(&[*authorization_id]),
             Self::List { registration_id } => ids(&[*registration_id]),

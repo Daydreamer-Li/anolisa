@@ -13,6 +13,7 @@ struct Kernel {
     installs: usize,
     fail_install: bool,
     fail_invalidate: bool,
+    default_disabled: std::cell::Cell<Option<Uuid>>,
 }
 fn err(code: &str) -> RemoteError {
     RemoteError {
@@ -47,6 +48,10 @@ impl SessionKernel for Kernel {
             return Err(err("internal_error"));
         }
         self.invalidated.insert(request.authorization_id);
+        Ok(())
+    }
+    fn disable_default_access(&self, id: Uuid) -> Result<(), RemoteError> {
+        self.default_disabled.set(Some(id));
         Ok(())
     }
     fn install(
@@ -128,50 +133,27 @@ fn get(controller: &mut SessionController<Kernel>, id: Uuid) -> SessionPolicySta
 }
 
 #[test]
-fn admission_is_first_only_and_preserves_the_authorization_identity() {
+fn failure_to_record_first_install_disables_default_access() {
     let (mut controller, instance) = setup();
-    let mut req = request(&instance, "a");
-    let admission = SessionOperation::AdmitUnconfigured {
-        registration_id: req.registration_id,
-        session_key: req.session_key.clone(),
-        authorization_id: req.authorization_id,
-    };
-    let admitted = controller.dispatch(admission.clone()).unwrap();
-    assert_eq!(controller.dispatch(admission.clone()).unwrap(), admitted);
-    assert_eq!(controller.kernel().installs, 1);
-
-    let wrong_id = SessionOperation::AdmitUnconfigured {
-        registration_id: req.registration_id,
-        session_key: req.session_key.clone(),
-        authorization_id: Uuid::new_v4(),
-    };
-    assert_eq!(
-        controller.dispatch(wrong_id).unwrap_err().code,
-        "binding_conflict"
-    );
-    let wrong_key = SessionOperation::AdmitUnconfigured {
-        registration_id: req.registration_id,
-        session_key: SessionKey("other".into()),
-        authorization_id: req.authorization_id,
-    };
-    assert_eq!(
-        controller.dispatch(wrong_key).unwrap_err().code,
-        "binding_conflict"
-    );
-    assert_eq!(controller.kernel().installs, 1);
-
+    controller.kernel_mut().fail_invalidate = true;
+    let req = request(&instance, "a");
     assert_eq!(
         apply(&mut controller, &req).unwrap_err().code,
-        "generation_conflict"
+        "commit_indeterminate"
     );
-    req.expected_version = 1;
-    req.security_version = 2;
-    let updated = apply(&mut controller, &req).unwrap();
     assert_eq!(
-        controller.dispatch(admission).unwrap(),
-        SessionResponse::Policy(updated)
+        controller.kernel().default_disabled.get(),
+        Some(instance.registration_id)
     );
-    assert_eq!(controller.kernel().installs, 2);
+    assert_eq!(controller.kernel().installs, 0);
+}
+
+#[test]
+fn removed_admission_command_is_rejected() {
+    let body = serde_json::json!({"command": "admit_unconfigured", "params": {
+        "registration_id": Uuid::new_v4(), "session_key": "a", "authorization_id": Uuid::new_v4(),
+    }});
+    assert!(serde_json::from_value::<SessionOperation>(body).is_err());
 }
 
 #[test]
@@ -517,6 +499,10 @@ fn bounded_records_never_evict_live_authorizations() {
             .unwrap_err()
             .code,
         "capacity_exceeded"
+    );
+    assert_eq!(
+        controller.kernel().default_disabled.get(),
+        Some(instance.registration_id)
     );
     let SessionResponse::Policies(statuses) = controller
         .dispatch(SessionOperation::List {

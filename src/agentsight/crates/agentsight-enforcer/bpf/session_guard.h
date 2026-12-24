@@ -22,6 +22,7 @@ struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 64); __type(key, _
 // 索引不复用；不确定与已销毁分别记录，失败不能覆盖确切终态。
 struct runtime_lifecycle { __u32 state, uncertain; };
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 65); __type(key, __u32); __type(value, struct runtime_lifecycle); } instance_lifecycle SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 65); __type(key, __u32); __type(value, __u32); } default_access SEC(".maps");
 struct task_key { __u64 task, start; };
 struct session_tag { __u8 identity[32]; __u32 instance, domain, valid, source; };
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(map_flags, BPF_F_NO_PREALLOC); __uint(max_entries, 4096); __type(key, struct task_key); __type(value, struct session_tag); } inherited_sessions SEC(".maps");
@@ -213,8 +214,9 @@ static __noinline int session_check(struct dentry *entry, __u32 operation, bool 
     __u64 version = active ? active->version : 0;
     // 截止时间包含主机休眠，不能因暂停时钟而延长绝对授权期限。
     struct runtime_lifecycle *lifecycle = bpf_map_lookup_elem(&instance_lifecycle, &tag.instance);
-    bool authorized = active && active->active && lifecycle
-        && *(volatile __u32 *)&lifecycle->state == 1 && !*(volatile __u32 *)&lifecycle->uncertain
+    bool live = lifecycle && *(volatile __u32 *)&lifecycle->state == 1
+        && !*(volatile __u32 *)&lifecycle->uncertain;
+    bool authorized = active && active->active
         && (!active->deadline || active->deadline > bpf_ktime_get_boot_ns());
     struct grant_key grant = { .authorization = auth_key, .version = version };
     __u64 original_ino = 0;
@@ -234,8 +236,14 @@ static __noinline int session_check(struct dentry *entry, __u32 operation, bool 
         if (boundary) {
             if (anchor) return session_denied(tag, operation, 6, original_ino, version);
             if (!tag.valid) return session_denied(tag, operation, 1, original_ino, version);
+            if (!live) return session_denied(tag, operation, 2, original_ino, version);
+            if (!active) {
+                __u32 *enabled = bpf_map_lookup_elem(&default_access, &tag.instance);
+                if (enabled && *(volatile __u32 *)enabled) return 0;
+                return session_denied(tag, operation, 2, original_ino, version);
+            }
             if (!authorized) return session_denied(tag, operation, 2, original_ino, version);
-            if (active && active->restricted) {
+            if (active->restricted) {
                 __u64 requested = ((restrict_op & 1) ? active->tree_read : 0)
                     | ((restrict_op & 2) ? active->tree_write : 0)
                     | ((restrict_op & 4) ? active->tree_delete : 0);

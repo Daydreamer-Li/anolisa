@@ -214,28 +214,18 @@ def run(harness_binary, enforcer_binary):
                 dict(path='/b/file', kind='exact_file', exclusions=[],
                      protections=dict(read=True, ordinary_write=False, delete=False))])
             control(peer, 'mark', session_key='a')
-            check('missing_policy_is_not_clear', control(peer, 'read', path=str(view / 'a/file')).get('errno') == errno.EPERM)
-            identity_fields = ('registration_id', 'session_key', 'authorization_id')
-            admission_a = {key: policy[key] for key in identity_fields}
+            check('valid_marker_without_policy_allows_file',
+                  control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
+            check('no_policy_still_obeys_container_deny',
+                  control(peer, 'read', path=str(view / 'a/baseline')).get('errno') == errno.EPERM)
             policy_a = {**policy, 'file_protection_policy': deny_b}
-            check('policy_ready', session('apply', policy_a)['coverage_ready'])
-            check('late_admission_preserves_first_policy',
-                  session('admit_unconfigured', admission_a)['request'] == policy_a)
+            check('first_policy_ready_without_admission', session('apply', policy_a)['coverage_ready'])
             check('unmatched_file_allowed', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
             check('baseline_deny_wins', control(peer, 'read', path=str(view / 'a/baseline')).get('errno') == errno.EPERM)
             check('session_deny_matches', control(peer, 'read', path=str(view / 'b/file')).get('errno') == errno.EPERM)
             policy_b = {**policy, 'session_key': 'b', 'authorization_id': str(uuid.uuid4())}
-            admission_b = {key: policy_b[key] for key in identity_fields}
             control(peer, 'mark', session_key='b')
-            check('unconfigured_denies_before_admission',
-                  control(peer, 'read', path=str(view / 'b/file')).get('errno') == errno.EPERM)
-            admitted = session('admit_unconfigured', admission_b)
-            check('unconfigured_session_ready_without_policy_apply', admitted['coverage_ready']
-                  and admitted['policy_committed'] and admitted['state'] == 'enforced'
-                  and admitted['request']['security_version'] == 1 and admitted['deadline_ns'] is None
-                  and 'file_protection_policy' not in admitted['request'])
-            check('admission_keeps_container_deny',
-                  control(peer, 'read', path=str(view / 'a/baseline')).get('errno') == errno.EPERM)
+            session('get', {'authorization_id': policy_b['authorization_id']}, expected_error='not_found')
             check('same_thread_can_read_b_after_switch', control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
             check('no_implicit_workspace_isolation', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
             control(peer, 'mark', session_key='a')
@@ -305,9 +295,8 @@ def run(harness_binary, enforcer_binary):
                        'expected_version': 0, 'security_version': 1, 'file_protection_policy': {
                            **restrictions, 'targets': [{**restrictions['targets'][2], 'path': '/control'}]}}
             session('apply', outside, expected_error='unsupported_policy')
-            admission_outside = {key: outside[key] for key in identity_fields}
-            stalled = session('admit_unconfigured', admission_outside)
-            check('admission_does_not_clear_failed_install', stalled['state'] == 'blocked'
+            stalled = session('get', {'authorization_id': outside['authorization_id']})
+            check('failed_first_install_is_recorded', stalled['state'] == 'blocked'
                   and not stalled['coverage_ready'] and stalled['request'] == outside)
             control(peer, 'mark', session_key=outside['session_key'])
             check('failed_install_is_still_denied',
@@ -317,21 +306,16 @@ def run(harness_binary, enforcer_binary):
             session('revoke', dict(authorization_id=policy['authorization_id'], expected_version=4))
             session('apply', {**restricted, 'expected_version': 4, 'security_version': 5},
                     expected_error='binding_conflict')
-            revoked = session('admit_unconfigured', admission_a)
-            check('admission_does_not_revive_revoked_session', revoked['state'] == 'revoked'
-                  and not revoked['coverage_ready'])
             check('revoked_access_denied', control(peer, 'read', path=str(view / 'a/file')).get('errno') == errno.EPERM)
             control(peer, 'mark', session_key='b')
             check('revoking_a_does_not_affect_b', control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
             deny_a = {**deny_b, 'targets': [{**deny_b['targets'][0], 'path': '/a/file'}]}
-            long_lived = {**policy_b, 'expected_version': 1, 'security_version': 2,
-                          'lifetime': 'instance', 'file_protection_policy': deny_a}
+            long_lived = {**policy_b, 'lifetime': 'instance', 'file_protection_policy': deny_a}
             del long_lived['valid_until_ms']
             indefinitely = session('apply', long_lived)
             check('instance_lifetime_ready', indefinitely['coverage_ready'] and indefinitely['deadline_ns'] is None)
-            check('admission_retry_preserves_later_blacklist',
-                  session('admit_unconfigured', admission_b)['request'] == long_lived
-                  and control(peer, 'read', path=str(view / 'a/file')).get('errno') == errno.EPERM)
+            check('first_apply_enforces_blacklist_for_previously_unconfigured_session',
+                  control(peer, 'read', path=str(view / 'a/file')).get('errno') == errno.EPERM)
             b_path = str(view / 'b/file')
             peer.send(json.dumps(dict(action='lifetime_probe', path=b_path)).encode())
             payload, ancillary, flags, _ = peer.recvmsg(4096, socket.CMSG_SPACE(4), socket.MSG_CMSG_CLOEXEC)
@@ -371,9 +355,7 @@ def run(harness_binary, enforcer_binary):
             request(dict(command='release_cgroup_target', params=dict(registration_id=registered['registration_id'])))
             new_policy = {**policy, 'session_key': 'new-a', 'authorization_id': str(uuid.uuid4())}
             session('apply', new_policy, expected_error='target_stale')
-            session('admit_unconfigured', {key: new_policy[key] for key in identity_fields},
-                    expected_error='target_stale')
-            check('released_target_cannot_accept_new_session_policy_or_admission', True)
+            check('released_target_cannot_accept_new_session_policy', True)
             print(output / 'result.json')
         finally:
             sender.close()

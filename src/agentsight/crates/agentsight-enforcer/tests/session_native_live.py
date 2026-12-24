@@ -323,7 +323,11 @@ def verify(binary):
             registration_id = target['registration_id']
             call({'fixture': 'delegate', 'registration_id': registration_id, 'socket': str(actor_path / 'carrier.sock')})
             received = json.loads(conn.recv(16384))
+            control(conn, 'mark', session_key='before-confirm')
+            denied = control(conn, 'read', path=str(view / 'a/secret'))
+            record('valid_marker_cannot_allow_access_before_fd_confirmation', denied, denied.get('errno') == 1)
             call({'fixture': 'confirm', 'registration_id': registration_id, 'map_id': received['map_id']})
+            control(conn, 'mark')
             observed = control(conn, 'read', path=str(view / 'control'))
             record('unrelated_access_before_session', observed, observed.get('value') == 'unrelated')
             instance = call({'command': 'register_instance', 'params': {'registration_id': target['registration_id'], 'instance_key': key}})['data']

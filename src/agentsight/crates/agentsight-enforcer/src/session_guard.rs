@@ -107,6 +107,7 @@ impl NativeSessionKernel {
             ("runtime_instances", 16, 24),
             ("observed_instances", 4, 8),
             ("instance_lifecycle", 4, 8),
+            ("default_access", 4, 4),
             ("inherited_sessions", 16, 48),
             ("pending_exec", 8, 48),
             ("session_active", 40, 48),
@@ -254,7 +255,18 @@ impl NativeSessionKernel {
                 "delegated carrier object mismatch",
             ));
         }
-        instance.delegated = true;
+        if !instance.delegated {
+            self.maps
+                .get("default_access")
+                .ok_or_else(|| failure("internal_error", "default access map absent"))?
+                .update(
+                    &instance.number.to_ne_bytes(),
+                    &1_u32.to_ne_bytes(),
+                    MapFlags::ANY,
+                )
+                .map_err(kernel_error)?;
+            instance.delegated = true;
+        }
         Ok(())
     }
     /// 向受信对象通道发送载体附件；普通控制 STREAM 不附带 FD。
@@ -412,6 +424,19 @@ impl SessionKernel for NativeSessionKernel {
             .flatten()
             .and_then(|bytes| word64(&bytes).ok())
             == Some(instance.proof.start_boottime_ns)
+    }
+    fn disable_default_access(&self, registration_id: Uuid) -> Result<(), RemoteError> {
+        let instance = self
+            .instances
+            .get(&registration_id)
+            .ok_or_else(|| failure("not_found", "unknown session instance"))?;
+        self.map("default_access")?
+            .update(
+                &instance.number.to_ne_bytes(),
+                &0_u32.to_ne_bytes(),
+                MapFlags::ANY,
+            )
+            .map_err(kernel_error)
     }
     fn invalidate(&mut self, request: &SessionPolicyRequest) -> Result<(), RemoteError> {
         let key = self.key(request)?;
