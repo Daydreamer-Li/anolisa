@@ -128,6 +128,53 @@ fn get(controller: &mut SessionController<Kernel>, id: Uuid) -> SessionPolicySta
 }
 
 #[test]
+fn admission_is_first_only_and_preserves_the_authorization_identity() {
+    let (mut controller, instance) = setup();
+    let mut req = request(&instance, "a");
+    let admission = SessionOperation::AdmitUnconfigured {
+        registration_id: req.registration_id,
+        session_key: req.session_key.clone(),
+        authorization_id: req.authorization_id,
+    };
+    let admitted = controller.dispatch(admission.clone()).unwrap();
+    assert_eq!(controller.dispatch(admission.clone()).unwrap(), admitted);
+    assert_eq!(controller.kernel().installs, 1);
+
+    let wrong_id = SessionOperation::AdmitUnconfigured {
+        registration_id: req.registration_id,
+        session_key: req.session_key.clone(),
+        authorization_id: Uuid::new_v4(),
+    };
+    assert_eq!(
+        controller.dispatch(wrong_id).unwrap_err().code,
+        "binding_conflict"
+    );
+    let wrong_key = SessionOperation::AdmitUnconfigured {
+        registration_id: req.registration_id,
+        session_key: SessionKey("other".into()),
+        authorization_id: req.authorization_id,
+    };
+    assert_eq!(
+        controller.dispatch(wrong_key).unwrap_err().code,
+        "binding_conflict"
+    );
+    assert_eq!(controller.kernel().installs, 1);
+
+    assert_eq!(
+        apply(&mut controller, &req).unwrap_err().code,
+        "generation_conflict"
+    );
+    req.expected_version = 1;
+    req.security_version = 2;
+    let updated = apply(&mut controller, &req).unwrap();
+    assert_eq!(
+        controller.dispatch(admission).unwrap(),
+        SessionResponse::Policy(updated)
+    );
+    assert_eq!(controller.kernel().installs, 2);
+}
+
+#[test]
 fn idempotent_apply_keeps_fixed_deadline_and_install_count() {
     let (mut controller, instance) = setup();
     let req = request(&instance, "a");

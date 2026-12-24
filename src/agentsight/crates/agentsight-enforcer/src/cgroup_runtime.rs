@@ -132,7 +132,8 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
         operation: agentsight_enforcement_protocol::SessionOperation,
     ) -> Result<CgroupResponse, RemoteError> {
         use agentsight_enforcement_protocol::{
-            SESSION_CARRIER_ABI, SessionCapabilities, SessionOperation, SessionResponse,
+            SESSION_CARRIER_ABI, SessionCapabilities, SessionOperation, SessionPolicyRequest,
+            SessionResponse,
         };
         let Some(sessions) = &mut self.sessions else {
             return if matches!(operation, SessionOperation::GetCapabilities) {
@@ -169,8 +170,13 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
                     .map_err(guard_error)?;
                 sessions.provide_target(target, view)?;
             }
-            SessionOperation::Apply(request) => {
-                let id = request.registration_id;
+            SessionOperation::Apply(SessionPolicyRequest {
+                registration_id, ..
+            })
+            | SessionOperation::AdmitUnconfigured {
+                registration_id, ..
+            } => {
+                let id = *registration_id;
                 if !self.targets.contains_key(&id) {
                     return Err(failure(
                         "target_stale",

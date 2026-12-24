@@ -40,6 +40,7 @@ Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独�
 | --- | --- | --- |
 | `get_capabilities` | 省略 | `capabilities`：`carrier_abi`、`file_syscalls`、`shell_inheritance`、`gaps` |
 | `register_instance` | `registration_id`、`instance_key` | `instance`：`registration_id`、`instance_key`、`carrier_abi`、`coverage_ready` |
+| `admit_unconfigured` | `registration_id`、`session_key`、`authorization_id` | `policy`：首次确认无策略时安装空黑名单；已有记录则仅返回实际状态 |
 | `apply` | 见下表 | `policy`：`request`、`deadline_ns`（有限期限为十进制字符串，随实例有效为 `null`）、`state`、`policy_committed`、`coverage_ready`、`gaps` |
 | `get` | `authorization_id` | `policy` |
 | `list` | `registration_id` | `policies`：该登记所绑定 Runtime 的授权记录，包括终态 |
@@ -61,6 +62,14 @@ Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独�
 `session.apply` 和 `session.list` 只用 `registration_id` 定位目标，不接受旧的 Runtime ID 字段。登记和策略回执也不返回 Runtime ID。审计事件用 `registration_id` 标识所属容器登记，无法关联时为 `null`。SecCore 无须保存或解析 Sight 的内部进程标识。
 
 SecCore 不需要计算授权摘要；Sight 返回完整 `request` 供对账。重试须携带同一份请求。同一版本的授权内容发生变化时，Sight 拒绝覆盖。控制 socket 仅对可信控制端开放，授权 ID 不用于鉴权。
+
+### 启动从未配置策略的会话
+
+SecCore 不需要为了每次会话创建或结束而主动下发策略。可信启动编排应在首次受管目录访问前，根据权威策略源确认该会话是否有策略：有策略时等待 `session.apply` 返回就绪；只有确认无策略时，才经同一受保护的控制 socket 调用 `session.admit_unconfigured`。普通 Agent 不能调用此入口；策略源不可用、结论未确认或已有策略待安装时，可信启动编排也不得用此入口代替策略下发。启动编排须与策略写入方对齐启动和策略变更的顺序；Sight 无法判断尚未送达的策略，不会在内核查不到策略时自动放行。
+
+首次准入使用 `registration_id`、`session_key` 和与 SecCore 共享的稳定 `authorization_id`，并要求 Runtime 已登记、就绪。Sight 通过现有安装链路提交空黑名单，回执的 `security_version` 为 `1`，有效期随实例。只有 `state=enforced`、`policy_committed=true`、`coverage_ready=true` 才可派发任务，容器禁止规则和 Linux 权限仍然生效。
+
+重复确认同一会话只读回现有状态，不覆盖已经提交的黑名单、不恢复安装失败、过期或撤销的记录。身份不匹配时拒绝。SecCore 后续为该会话配置黑名单，应按同一 `authorization_id` 查询当前版本；若仍是首次准入的版本 `1`，就传 `expected_version=1` 和更高的 `security_version`。此候选分支实现 Sight 入口和本地夹具，真实启动编排仍需接入策略来源及上述确认流程，不需要改 AW 标记表 ABI。
 
 ### A、B 两个会话如何下发
 

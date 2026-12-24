@@ -152,6 +152,13 @@ impl<K: SessionKernel> SessionController<K> {
                 self.instances.insert(registration_id, value.clone());
                 Ok(SessionResponse::Instance(value))
             }
+            SessionOperation::AdmitUnconfigured {
+                registration_id,
+                session_key,
+                authorization_id,
+            } => self
+                .admit_unconfigured(registration_id, session_key, authorization_id)
+                .map(SessionResponse::Policy),
             SessionOperation::Apply(request) => self.apply(request).map(SessionResponse::Policy),
             SessionOperation::Get { authorization_id } => {
                 self.status(authorization_id).map(SessionResponse::Policy)
@@ -199,6 +206,37 @@ impl<K: SessionKernel> SessionController<K> {
             .get(&registration_id)
             .map(|_| ())
             .ok_or_else(|| failure("not_found", "container registration has no Runtime"))
+    }
+
+    fn admit_unconfigured(
+        &mut self,
+        registration_id: Uuid,
+        session_key: SessionKey,
+        authorization_id: Uuid,
+    ) -> Result<SessionPolicyStatus, RemoteError> {
+        if let Some(record) = self.records.get(&authorization_id) {
+            if record.status.request.registration_id != registration_id
+                || record.status.request.session_key != session_key
+            {
+                return Err(failure(
+                    "binding_conflict",
+                    "authorization identity cannot change",
+                ));
+            }
+            // A late admission must report, not replace, a newer or terminal policy.
+            return self.status(authorization_id);
+        }
+        self.apply(SessionPolicyRequest {
+            registration_id,
+            session_key,
+            authorization_id,
+            expected_version: 0,
+            security_version: 1,
+            lifetime: SessionLifetime::Instance,
+            valid_until_ms: None,
+            file_protection_policy: None,
+            coverage_mode: CgroupCoverageMode::FileSyscalls,
+        })
     }
 
     fn apply(&mut self, request: SessionPolicyRequest) -> Result<SessionPolicyStatus, RemoteError> {
