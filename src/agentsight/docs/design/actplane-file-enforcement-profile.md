@@ -229,6 +229,53 @@ dedicated UDS, and a dedicated bpffs root, leaving the existing service on port
 6. reject invalid policy DSL and stale process identity with client-actionable
    HTTP responses.
 
+## Enforcer startup memory
+
+The baseline is the `agentsight-enforcer` release build from `sight/v0.19.1`.
+On one Linux 5.10 host with BPF LSM enabled, we ran the enforcer alone with the
+real ActPlane backend and the `credential-exfiltration` profile. Peak RSS is
+`VmHWM` at socket readiness. Idle PSS, which apportions shared pages, was sampled
+every 0.5 seconds for 10 seconds after readiness. These are process measurements,
+not container memory limits or totals for kernel BPF allocations.
+
+| Measurement | Unmodified baseline | With both changes |
+| --- | ---: | ---: |
+| Cold-start peak RSS | 46.7–47.1 MiB | 39.9–40.2 MiB |
+| Restart peak RSS with old pins | 46.9–47.0 MiB | 42.1–42.3 MiB |
+| Idle PSS | 34.4–36.4 MiB | about 9.5 MiB |
+
+The object loader now releases its relocation BTF (parsed kernel type metadata)
+before the attachment phase parses BTF again. On glibc, the enforcer also
+returns unused allocator pages once before binding its service socket. The
+first change lowers the startup peak; the second lowers idle memory. Neither
+changes the profile, programs, buffer capacity, or policy contract.
+
+Two patched runs of each startup path completed, and five live-kernel tests
+passed, covering credential audit events, directory-tree read protection, file
+protection, credentials in a private mount, and policy classification. The
+host cannot pin tracepoint links, so the restart path reinstalled the engine
+instead of reopening a complete set of pinned links.
+
+### Follow-up work
+
+- [ ] Measure startup allocations around object parsing and relocation, BTF
+  lookup, program load and attachment, and event-poller initialization. Rank
+  the phases by peak RSS and distinguish live allocations from freed pages
+  retained by the allocator.
+- [ ] If BTF is still the largest contributor, test sharing one parsed BTF
+  representation where the loader and hook lookup APIs allow it. Verify the
+  same hook selection and error handling for missing or unreadable BTF before
+  replacing either lookup. Otherwise, shorten the lifetime of the largest
+  measured temporary allocation first.
+- [ ] Repeat the comparison on a kernel that can reopen pinned tracepoint links
+  as well as on the Linux 5.10 reinstall path. Confirm expected active policies
+  block, permitted operations still succeed, and audit delivery survives runtime
+  reinitialization. Do not trade away required hooks or audit capacity.
+- [ ] Measure the full `agent-sec-core` and `agentsight-enforcer` deployment in
+  the target container, with startup and representative policy activity. Use
+  the container cgroup memory peak and check for out-of-memory events before
+  recommending any container limit, including a 20–30 MiB target.
+
 ## Upstream Exit Criteria
 
 Submit the compatibility behavior and its regression tests to ActPlane.

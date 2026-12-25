@@ -3495,15 +3495,18 @@ impl Loader {
             }
         }
 
-        let mut loader = EbpfLoader::new();
-        loader
-            .allow_unsupported_maps()
-            .set_global("enforce_mode", &enforce_mode, true)
-            .set_global("policy_features", &policy_features, true);
-
-        let mut bpf = loader
-            .load(object_bytes())
-            .map_err(|e| err(format!("Ebpf::load: {e}")))?;
+        let mut bpf = {
+            // The object loader owns relocation BTF. Release it before the
+            // attachment phase reads kernel BTF to resolve LSM hooks.
+            let mut loader = EbpfLoader::new();
+            loader
+                .allow_unsupported_maps()
+                .set_global("enforce_mode", &enforce_mode, true)
+                .set_global("policy_features", &policy_features, true);
+            loader
+                .load(object_bytes())
+                .map_err(|e| err(format!("Ebpf::load: {e}")))?
+        };
 
         // Populate writable array maps for updates and rules.
         populate_update_map(&mut bpf, &cfg)?;

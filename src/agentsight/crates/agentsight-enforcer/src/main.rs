@@ -83,6 +83,13 @@ fn run(socket_path: String) -> anyhow::Result<()> {
     {
         log::warn!("{message}");
     }
+    // ActPlane's loader creates large temporary allocations before the daemon
+    // starts serving. Return unused pages rather than retaining them in glibc.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim is thread-safe and does not access live allocations.
+    unsafe {
+        libc::malloc_trim(0);
+    }
     let service = EnforcerService::bind(&socket_path, backend, None)?;
     log::info!("agentsight-enforcer listening on {socket_path}");
     service.serve_until(stop.as_ref())?;
