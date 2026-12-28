@@ -61,6 +61,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::var_os("CARGO_FEATURE_CGROUP_SESSION_GUARD").is_some() {
         sources.extend(["cgroup_session_guard", "session_identity"]);
     }
+    let strip_debug = env::var("DEBUG").as_deref() == Ok("false");
+    let strip = env::var_os("LLVM_STRIP").unwrap_or_else(|| "llvm-strip".into());
+    println!("cargo:rerun-if-env-changed=LLVM_STRIP");
     for source in sources {
         let mut compiler = Command::new(&clang);
         if matches!(source, "cgroup_file_guard" | "cgroup_session_guard") && rename_has_flags {
@@ -75,6 +78,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .status()?;
         if !status.success() {
             return Err(format!("{source} BPF compile failed: {status}").into());
+        }
+        // Embedded DWARF is paged in by libbpf. Keep BTF and CO-RE relocations.
+        if strip_debug {
+            match Command::new(&strip)
+                .arg("--strip-debug")
+                .arg(out.join(format!("{source}.bpf.o")))
+                .status()
+            {
+                Ok(status) if !status.success() => {
+                    return Err(format!("strip {source} BPF debug info: {status}").into());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    println!("cargo:warning=llvm-strip unavailable, retaining {source} DWARF");
+                }
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
         }
     }
     Ok(())

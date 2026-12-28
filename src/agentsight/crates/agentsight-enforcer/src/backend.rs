@@ -104,6 +104,11 @@ pub(crate) fn observed_target_unavailable() -> RemoteError {
 
 /// Privileged policy lifecycle and violation source.
 pub trait EnforcementBackend: Send + Sync + 'static {
+    /// Reject PID operations before creating leases or acknowledging subscriptions.
+    fn supports_pid_commands(&self) -> bool {
+        true
+    }
+
     /// Reports whether the backend can accept policy operations.
     ///
     /// # Errors

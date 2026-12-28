@@ -65,13 +65,13 @@ def run(harness_binary, enforcer_binary, direct=False, aw_python_src=None, aw_no
         peer.send(json.dumps(dict(action=action, **data)).encode())
         return json.loads(peer.recv(16384))
 
-    def request(operation, expected_error=None):
+    def request(operation, expected_error=None, *, cgroup=True):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(5)
             client.connect(str(sockets / 'enforcer.sock'))
             request_id = str(uuid.uuid4())
             frame = dict(protocol_version=5, request_id=request_id,
-                         command=dict(command='cgroup', params=dict(operation=operation)))
+                         command=dict(command='cgroup', params=dict(operation=operation)) if cgroup else operation)
             client.sendall(json.dumps(frame).encode() + b'\n')
             with client.makefile('rb') as reader:
                 reply = json.loads(reader.readline(1048577))
@@ -170,6 +170,10 @@ def run(harness_binary, enforcer_binary, direct=False, aw_python_src=None, aw_no
             if not direct:
                 sender.close()
             first_worker = worker(holder)
+            if env.get('ACTPLANE_PINNED_PROFILE') == 'cgroup-only':
+                for command in ('health', 'list_bindings', 'subscribe_security_events'):
+                    request(dict(command=command), expected_error='unsupported_environment', cgroup=False)
+                    check('reject_pid_' + command, True)
             mountinfo = Path(f'/proc/{holder.pid}/mountinfo').read_text()
             if direct:
                 check('direct_with_securityfs' if keep_securityfs else 'direct_without_securityfs',

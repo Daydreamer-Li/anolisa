@@ -75,6 +75,14 @@ for file deletion protection. Even with BPF-LSM active, `ready=true` does not im
 reports the requested profile and activation requirements. SecCore continues to reject
 Apply with `AGENTSIGHT_FILE_DELETE_GUARD_UNAVAILABLE`; it does not silently allow it.
 
+For a dedicated cgroup file guard, set `ACTPLANE_PINNED_PROFILE=cgroup-only` to skip
+the PID engine and its BPF maps. This mode requires an enforcer built with
+`actplane,cgroup-file-guard` and a private `AGENTSIGHT_CGROUP_CONFIG`. For session
+protection, build with `actplane,cgroup-session-guard` and supply the session
+configuration as well. The holder and worker stay active. This mode provides
+neither PID policies nor credential-to-network blocking. Keep any service that
+still enforces those policies running separately.
+
 Before activation, verify that `/sys/kernel/security/lsm` lists `bpf`. The enforcer and
 its target may share either the host's initial PID namespace or a container's default PID
 namespace; `hostPID: true` / `--pid=host` is not required for a same-container target. The
