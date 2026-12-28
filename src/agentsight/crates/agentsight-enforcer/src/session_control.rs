@@ -8,6 +8,9 @@ mod audit;
 
 /// 内核后端必须先使旧授权失效，且在新规则完全提交后才能确认成功。
 pub trait SessionKernel: Send {
+    /// Advance pending FD handoffs only while the parent registration is live.
+    fn poll_carrier(&mut self, _live: &dyn Fn(Uuid) -> bool) {}
+
     /// 从已登记容器提供正确文件视图，不接受普通请求指定宿主路径。
     fn provide_target(
         &mut self,
@@ -426,6 +429,9 @@ impl<K: SessionKernel> SessionController<K> {
 }
 /// 持有者内的会话执行代理，不把 FD 交付接口暴露给普通 UDS 客户端。
 pub trait SessionExecution: Send {
+    /// Give the holder a bounded opportunity to service the private carrier socket.
+    fn poll_carrier(&mut self, _live: &dyn Fn(Uuid) -> bool) {}
+
     /// worker 失联期间仍有界接收真实拒绝。
     fn tick(&mut self) {}
     /// 核验过的父容器视图。
@@ -440,6 +446,10 @@ pub trait SessionExecution: Send {
     fn depends_on(&self, registration_id: Uuid) -> bool;
 }
 impl<K: SessionKernel> SessionExecution for SessionController<K> {
+    fn poll_carrier(&mut self, live: &dyn Fn(Uuid) -> bool) {
+        self.kernel.poll_carrier(live);
+    }
+
     fn tick(&mut self) {
         self.refresh_audit();
     }

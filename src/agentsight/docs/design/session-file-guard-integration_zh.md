@@ -1,6 +1,6 @@
 # Session 文件防护：单 Runtime 联调接口
 
-> 内部联调评估稿：以 `feature/sight/session-single-runtime` 工作树上的 Sight 接口为准，不是已发布的接口。基线为 [#14892](https://github.com/agentic-os-org/ANOLISA/pull/14892) 的 `1fda98788`，叠加 [#14377](https://github.com/agentic-os-org/ANOLISA/pull/14377) 的 `f973a4202` cgroup 变更和 Session 集成改动。两条 PR 均为本地集成输入，不代表已合入上游。
+> 内部联调评估稿：以 `feature/sight/carrier-socket` 工作树上的 Sight 接口为准，不是已发布的接口。基线为 [#14892](https://github.com/agentic-os-org/ANOLISA/pull/14892) 的 `1fda98788`，叠加 [#14377](https://github.com/agentic-os-org/ANOLISA/pull/14377) 的 `f973a4202` cgroup 变更和 Session 集成改动。两条 PR 均为本地集成输入，不代表已合入上游。
 
 **本接口仅用于单 Runtime 部署：每个 Agent 业务容器根 cgroup 的 `registration_id` 只绑定一次 Runtime 进程生命周期。** 一个 Runtime 可以承载多个 Session；普通 Shell 后代继承会话身份，不另登记。Sight 拒绝在同一登记下换绑另一个 Runtime，即使旧 Runtime 已退出。Runtime 重启须使用新的业务 cgroup 登记并重新交付 FD；本版不支持在原 cgroup 内重启后沿用旧登记，也不支持热切换进程。
 
@@ -24,7 +24,7 @@ Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独�
 | Sight Enforcer | 核验目标与文件视图，创建并持有标记表，安装和执行策略，记录拒绝事件。 |
 | AW | 按实际执行线程写入、恢复或清除标记。不写权限表，不从 `session.start/end` 自行授权或撤权。 |
 
-AW 写标时使用与 SecCore 下发一致的会话标识原值；该标识只用于会话归属，不作为 FD 交付通道的鉴权凭证。FD 的生产交付见下文待办。
+AW 写标时使用与 SecCore 下发一致的会话标识原值；该标识只用于会话归属，不作为 FD 交付通道的鉴权凭证。Python 和 Node.js Runtime 的直连流程见下文。
 
 ## SecCore：控制面接口
 
@@ -72,7 +72,7 @@ Session 黑名单以 Sight 在内核成功提交为生效点。SecCore 已配置
 
 1. **不挂载 cgroupfs，也不传递 cgroup 目录 FD。** 部署侧给 Sight 配置可信 Pod 和业务文件视图（`observed_kubernetes`），SecCore 用 `register_observed_cgroup_target` 登记同一 Pod 内的 cgroup v1 memory 容器根。按需要安装一份容器基线，再用返回的 `registration_id` 登记共享的 Runtime 实例。目标身份须由 Sight 在内核核验；核验失败不回退目录登记。业务文件视图独立于 cgroupfs，仍须由部署侧提供。
 
-   当前本地联调用测试夹具接收并确认 Map FD，再由 Runtime 访问受管范围外的文件，供内核观察实例；用同一组参数重试 `register_instance`，等实例的 `coverage_ready=true`。Sight 下发会话授权前会复核容器登记；登记已释放或目标已换代时拒绝。
+   使用直连模式时，先登记 Runtime，再让 AW 在该进程中接收并确认 Map FD。让 Runtime 访问受管范围外的文件，供内核观察实例。用同一组参数重试 `register_instance`，等实例的 `coverage_ready=true`。Sight 下发会话授权前会复核容器登记；登记已释放或目标已换代时拒绝。
 2. SecCore 为 A 下发禁止规则；B 无策略时可不下发。下面的 B 请求仅演示如何显式提交空黑名单。示例假设 `/workspaces/a` 和 `/workspaces/b` 均已在可信实例配置中纳管，目录与实例 ID 都是示例值。发送时每条请求压成一行并以换行结束；示例的固定期限不是部署建议。
 
 A：策略随实例有效，禁止读 `/workspaces/a/private.txt`；其他访问不新增会话限制。
@@ -151,7 +151,7 @@ B：提交空黑名单，仍受容器基线和 Linux 权限约束。A 的禁止�
 
 ## AW：线程载体 ABI v3（候选）
 
-**当前实现用于本地联调，不是生产交付方式。** 测试夹具经 `AGENTSIGHT_SESSION_CONFIG` 和 `AGENTSIGHT_SESSION_BOOTSTRAP_FD` 给 Sight 提供实例证明和预连接的私有 `AF_UNIX/SOCK_SEQPACKET` 通道。Sight 通过 `SCM_RIGHTS` 发送一个真实 Map FD 和 JSON `[3,1024,64,instance_status]`。夹具代接收方完成映射结果确认，并回传 `{registration_id,carrier_abi,map_id}`，不附带 FD。回执只确认交付，不代表 Session 策略已生效。生产直连不以这个夹具或预连接配置为前提，具体接入见下文待办。普通策略控制 socket 不传 FD。
+**当前实现用于本地联调，不是生产交付方式。** 测试夹具经 `AGENTSIGHT_SESSION_CONFIG` 和 `AGENTSIGHT_SESSION_BOOTSTRAP_FD` 给 Sight 提供实例证明和预连接的私有 `AF_UNIX/SOCK_SEQPACKET` 通道。Sight 通过 `SCM_RIGHTS` 发送一个真实 Map FD 和 JSON `[3,1024,64,instance_status]`。夹具代接收方完成映射结果确认，并回传 `{registration_id,carrier_abi,map_id}`，不附带 FD。回执只确认交付，不代表 Session 策略已生效。下文的直连模式与这个预连接夹具互斥。普通策略控制 socket 不传 FD。
 
 **Agent 容器不需要 eBPF 权限。** Sight 在有权限的一侧创建带 `BPF_F_MMAPABLE` 的 ARRAY。AW 核对登记与 ABI 后，用 `mmap(PROT_READ | PROT_WRITE, MAP_SHARED)` 映射 64 KiB，再用内存原子操作写标，无需调用 `bpf()`、读取 Map 的 `fdinfo` 或挂载 bpffs、cgroupfs。规则表、其他实例的标记表和策略控制 socket 不交给 Agent。交付的 FD 应设为 close-on-exec，映射成功后可关闭原 FD；不要把 FD 或映射交给普通任务。映射失败不得报告就绪，不以增加 Agent 权限作为回退。ABI v3 的身份编码与 v2 不兼容。
 
@@ -173,26 +173,44 @@ Map 有 1024 行，行长 64 字节，固定字段按本机字节序；当前候
 
 ## 本地复验
 
-在 `src/agentsight` 下，使用支持并启用 BPF LSM 的 Linux 5.10 x86_64 测试机。测试驱动需要可创建合成 cgroup v1 和独立 PID 命名空间，以及加载 BPF 的权限；`session_holder_live.py` 通过 `libseccomp.so.2` 让模拟 Agent 在非 root、零有效能力且禁止 `bpf()` 的条件下接收和写入标记表。不在生产实例上运行。以下两个测试分别覆盖文件判权和完整本地交付路径，使用合成数据和参考写表器，不调用 AW 或 SecCore 生产服务。
+在 `src/agentsight` 下，使用支持并启用 BPF LSM 的 Linux 5.10 x86_64 测试机。测试驱动需要可创建合成 cgroup v1 和独立 PID 命名空间，以及加载 BPF 的权限；`session_holder_live.py` 通过 `libseccomp.so.2` 让模拟 Agent 在非 root、零有效能力且禁止 `bpf()` 的条件下接收和写入标记表。不在生产实例上运行。以下测试使用合成数据。前两条 Python 命令使用参考写表器。后两条分别调用主干 AW Python 和 Node.js SDK，测试驱动提供可信进程证明并模拟 SecCore 请求。
+
+将 `AW_SDK` 设为[联调所用的上游版本](https://github.com/agentic-os-org/ANOLISA/tree/30ff87ab0c456c9159cfcc816769195bdf79e06c/src/aw/sdk)中 `src/aw/sdk` 的绝对路径。Node.js 测试需要 Node.js 22 和已构建的 `typescript/dist/tid-carrier.node`。非特权测试进程须能访问 SDK 和解释器的标准库。
 
 ```bash
 export CARGO_TARGET_DIR="$PWD/../../target/session-validation"
 cargo build --locked --offline -p agentsight-enforcer --bin agentsight-enforcer --example session_harness --no-default-features --features mock-backend,cgroup-session-guard
 python3.11 crates/agentsight-enforcer/tests/session_native_live.py "$CARGO_TARGET_DIR/debug/examples/session_harness"
 python3.11 crates/agentsight-enforcer/tests/session_holder_live.py "$CARGO_TARGET_DIR/debug/examples/session_harness" "$CARGO_TARGET_DIR/debug/agentsight-enforcer"
+python3.11 crates/agentsight-enforcer/tests/session_holder_live.py "$CARGO_TARGET_DIR/debug/examples/session_harness" "$CARGO_TARGET_DIR/debug/agentsight-enforcer" --direct --aw-python-src "$AW_SDK/python/src"
+python3.11 crates/agentsight-enforcer/tests/session_holder_live.py "$CARGO_TARGET_DIR/debug/examples/session_harness" "$CARGO_TARGET_DIR/debug/agentsight-enforcer" --direct --aw-node-module "$AW_SDK/typescript/dist/tid-carrier.mjs"
 ```
+
+上述构建仅为独立的 PID 后端选择 `mock-backend`，容器和会话仍使用真实 BPF。若要同时启用 ActPlane PID 后端，将构建特性改为 `actplane,cgroup-session-guard`，给两条直连命令加 `--keep-securityfs`。此时务必在私有挂载命名空间使用独立的 bpffs 和 `/run`、全新的 `ACTPLANE_BPF_PIN_ROOT` 和 `ACTPLANE_PINNED_PROFILE=agent-file-guard`，避免触碰宿主已有的引擎和运行锁。
 
 测试结束时输出结果 JSON 的本地路径；只有全部断言通过且进程以 0 退出才算通过。
 
 ## 验证结果与边界
 
 - **已本地验证**：Linux 5.10 x86_64 / cgroup v1。在 Sight 持有进程不挂载 cgroupfs、模拟 Agent 为非 root 且 `bpf()` 被 seccomp 拒绝时，holder 夹具通过实际控制 socket 验证了目标登记、FD 交付、共享映射写标、A/B 同线程切换、容器基线优先、worker 更换后持续执行和审计、有效标记的无策略会话无需准入且仍受容器基线约束、首次安装失败仍拒绝、A/B 没有隐式目录隔离、用空黑名单清除会话级禁止但保留容器级禁止、用更高版本重新下发黑名单且不影响另一个会话、拒绝迟到的撤销请求、真正撤销后拒绝重授，以及父登记释放后拒绝新下发。本地还验证了精确文件的读、写、删除拒绝，目录例外不覆盖其他规则，受限制的文件不能通过改名移入例外子树；主线程先退出时其他线程仍可访问，最后一个线程退出后仍存活的后代失权，随后允许解除父范围。另用内核组件夹具回归同号线程、线程池、Shell 后代、漏标/半写及有限期限到期。
-- **ACS 传输验证**：隔离测试 Pod 保持 `shareProcessNamespace=false`；Sidecar 在共享的 `/run/agent-sec-core/` 创建 socket，非特权接收方通过只读挂载连接，收到测试 `memfd` 后完成共享映射写入。此项不包含 ACS 上的 BPF Map 交付或连接身份核验。
+- **Linux 直连验证**。在 `5.10.134-19.2.an8.x86_64` 上，内核组件和预连接夹具分别通过 38 和 58 项检查。主干 AW Python SDK 通过 70 项直连检查，Node.js SDK 通过 29 项直连冒烟检查。两套直连测试均在 ActPlane PID 后端和模拟 PID 后端各跑一次。holder 均不挂载 cgroupfs，模拟 PID 后端还隐藏了 securityfs。两个 SDK 都在非特权、独立 PID 命名空间下接收真实 Map 并写标。测试覆盖同 UID 错误进程、连接方退出、错误登记、错误确认、重复领取、会话切换和文件判权。测试驱动提供可信身份并模拟 SecCore。
+- **ACS 传输验证**。在 `5.10.134-18.0.15.lifsea8.x86_64` 的隔离 Pod 中保持 `shareProcessNamespace=false`，使用独立 C 探针。持有端有 BPF 和 PERFMON 能力、锁定内存限额为 64 KiB 时，`memfd` 交付成功，创建 BPF Map 返回 `EPERM`。测试时为持有端加 SYS_RESOURCE 并将进程限额调至 64 MiB 后，非特权接收方通过只读挂载连接，收到真实的 1024 × 64 字节可映射 ARRAY，完成共享写入、持有端读回和确认。未测定最低限额。
+- **ACS 钩子验证**。同一探针在 ACS 成功加载并挂接两个 LSM 程序，实际打开文件和查询 `SO_PEERCRED` 后，`file_open` 与 `socket_getsockopt` 回调计数均为 0。对照 Linux 主机两者均为 1。该 ACS 环境尚不能验证连接身份和文件判权，需平台启用并验证这两个钩子。
 - **本机连接核验验证**：独立夹具将 BPF LSM 观察到的进程身份关联到服务端实际接收的 socket。同 UID、同本地 PID 的两个客户端中，仅与测试预期进程匹配的一方收到真实 BPF Map FD 并成功映射写入。测试预期身份由夹具提供，不代表生产核验已接入。
-- **未覆盖**：真实 AW/SecCore 产品链路、目标 ACS 文件钩子、全部异步/外部服务、已有 mmap 防护、整个 holder/sidecar 退出后的恢复。本方案不防御同进程任意代码篡改线程表，也不保证同进程共享内存或已读数据隔离。生产开关保持关闭，直到目标环境联调通过。
+- **未覆盖**：真实 AW/SecCore 产品链路、ACS 上的策略执行、全部异步/外部服务、已有 mmap 防护、整个 holder/sidecar 退出后的恢复。本方案不防御同进程任意代码篡改线程表，也不保证同进程共享内存或已读数据隔离。生产开关保持关闭，直到目标环境联调通过。
 
-## 待办：AW 与 ActPlane 直连交付 FD
+## AW 与 ActPlane 直连交付 FD（开发验证）
 
-- [ ] **ActPlane**：在共享目录下提供独立的 `/run/agent-sec-core/carrier.sock`，不复用 SecCore 的策略 socket。核验实际接收连接上的进程身份与已登记 Runtime 的关联：优先核对 AW 和 ActPlane 已有的身份与登记能力，匹配规则未定前不发送 FD。会话标识、客户端自报 PID、单独的 UID 或登记 ID 都不能作为交付凭证。
-- [ ] **AW**：从实际写表的 Runtime 连接，复用 [ABI v3 写入器](https://github.com/agentic-os-org/ANOLISA/pull/15813)。核对登记和 ABI，映射成功后在同一条连接回 ACK；Map 对象的核验留在有权限的 ActPlane 一侧，不要求非特权 AW 查询 Map ID。FD 交付与策略生效状态分开。
-- [ ] **联合验收**：目标 ACS 启用相关能力后，保持 PID 命名空间隔离，在正常部署下验证真实 Map FD 交付、写标和文件判权；同时验证同 UID 的非目标进程、错误登记和旧进程连接不会收到 FD。验收不依赖夹具注入的预连接 socket 或临时身份配置。
+在 `18f898a408` 的单 Runtime 接口上，`agentsight-enforcer` 的 holder 按 [AW 主干的 v3 协议](https://github.com/agentic-os-org/ANOLISA/blob/30ff87ab0c456c9159cfcc816769195bdf79e06c/docs/developer-guide/zh/aw/deployment/native-sdk.md#L740-L780) 向 AW 交付一张线程表。测试夹具原有的预连接模式仍可单独使用。两种模式均默认关闭。
+
+业务传入的 session ID 若在每个会话生命周期唯一且符合上文格式，可直接作为 `session_key`，由 AW 和 SecCore 使用完全相同的原值。多个会话复用同一 Runtime 的线程表。session ID 无法证明哪个进程有权领取这张表。部署侧仍须将目标 Runtime 的可信进程身份绑定到容器登记。
+
+直连启动时，holder 实际触发并检查 `file_open` 和 `socket_getsockopt` 回调。缺少回调时启动失败，禁止仅凭 UID 或 session ID 交付 FD。
+
+1. 使用 `cgroup-session-guard` 构建。直连部署将 `AGENTSIGHT_SESSION_CONFIG` 指向 holder 所有、权限 `0600` 的私有 JSON 文件，保留 `instances` 中原有的 [SessionInstanceProof](../../crates/agentsight-enforcer/src/session_guard/proof.rs)，把 `bootstrap_uid` 换成实际进程的 `runtime_uid` 和绝对路径 `carrier_socket`（建议 `/run/agent-sec-core/carrier.sock`），移除 `AGENTSIGHT_SESSION_BOOTSTRAP_FD`。共享目录由 holder 所有，组和其他用户不可写，业务侧只读挂载且可遍历。策略 socket 留在私有目录。若同名节点已存在，holder 拒绝启动。
+2. SecCore 按原流程登记容器并调用 `register_instance`。首次返回 `coverage_ready=false`。部署侧向 AW 提供可信的监听方 UID，可选提供 `registration_id` 和 `instance_key` 供 SDK 核对。AW 的 SDK 实例 ID 只用于本地派发核对。
+3. AW 用 `AF_UNIX/SOCK_SEQPACKET` 连接并核对服务端 UID，随后等待首包。holder 在已接受的连接上查询 `SO_PEERCRED`。BPF LSM 的 `socket_getsockopt` 钩子用内核保留的对端进程对象核对 TGID、启动纳秒、PID namespace 和 cgroup 域，查出该进程唯一的实例登记。holder 另查登记存活性、实例生命周期及实际安装的 Map ID 和布局。核验失败即关闭连接。
+4. holder 通过 `SCM_RIGHTS` 主动发送一个 FD 和 JSON `[3,1024,64,status]`。其中 `status` 提供非零 UUID `registration_id`、`instance_key` 和 `carrier_abi=3`。AW 映射成功后在同一连接回传 `{"registration_id":"<UUID>","carrier_abi":3}`，随即关闭连接和收到的 FD。holder 复核连接、登记和回执，确认交付后直接关闭连接。同一登记只允许一条在途交付，确认后拒绝重复领取。
+5. SDK 返回后仍须按上文复查实例和策略回执。确认超时或状态不明时，停止派发并核对控制面状态。停用前先停止派发、排空任务并关闭写入器。结束受保护实例后再移除直连配置，整个 holder 重启仍无恢复保证。
+
+**尚待联合验收**。现有 AW 的本地 PID 和启动 tick 不足以替代内核进程身份。接入可信进程证明并确认目标 ACS 的钩子及锁定内存限额后，保持 `shareProcessNamespace=false`，用实际 AW、SecCore 和 holder 复测直连交付、同 UID 非目标进程、错误登记、旧实例和文件判权。

@@ -16,12 +16,20 @@ import uuid
 from session_native_live import CARRIER_ABI, inspect_carrier_fd
 
 
-def run(harness_binary, enforcer_binary):
+def run(harness_binary, enforcer_binary, direct=False, aw_python_src=None, aw_node_module=None, keep_securityfs=False):
+    env = os.environ.copy()
+    if direct:
+        env['PYTHONPATH'] = str(aw_python_src or Path(__file__).resolve().parents[4] / 'aw/sdk/python/src')
     tag = 'sight-handoff-' + uuid.uuid4().hex[:8]
     sockets = Path('/run') / tag
     root = Path('/sys/fs/cgroup/memory') / ('pod' + str(uuid.uuid4()))
     output = Path(__file__).resolve().parents[5] / '.qoder' / '_scratch' / tag
     sockets.mkdir(mode=0o700)
+    endpoint = sockets / 'shared' / 'carrier.sock'
+    if direct:
+        sockets.chmod(0o711)
+        endpoint.parent.mkdir()
+        endpoint.parent.chmod(0o711)
     root.mkdir()
     group = root / (uuid.uuid4().hex + uuid.uuid4().hex)
     holder_group = root / (uuid.uuid4().hex + uuid.uuid4().hex)
@@ -48,10 +56,10 @@ def run(harness_binary, enforcer_binary):
                                                         'container_id': 'containerd://' + group.name}})
     results = {}
 
-    def check(name, ok):
+    def check(name, ok, detail=None):
         results[name] = bool(ok)
         (output / 'result.json').write_text(json.dumps(results, indent=2))
-        assert ok, name
+        assert ok, (name, detail) if detail is not None else name
 
     def control(peer, action, **data):
         peer.send(json.dumps(dict(action=action, **data)).encode())
@@ -108,10 +116,13 @@ def run(harness_binary, enforcer_binary):
 
     actor = holder = inspector = None
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer, (output / 'kernel.log').open('w') as log:
-        sender, launcher = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        if not direct:
+            sender, launcher = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         try:
             actor = subprocess.Popen(['unshare', '--pid', '--fork', '--mount-proc', '--kill-child', sys.executable,
-                                      str(Path(__file__).with_name('session_native_live.py')), '--restricted-child', str(group), str(sockets)], stdout=subprocess.PIPE, stderr=log, text=True)
+                                      str(Path(__file__).with_name('session_native_live.py')), '--restricted-child', str(group), str(sockets)],
+                                     env=env,
+                                     stdout=subprocess.PIPE, stderr=log, text=True)
             metadata = json.loads(actor.stdout.readline())
             restrictions = metadata['restrictions']
             check('agent_is_unprivileged', restrictions['uid'] != 0 and not any(restrictions['caps'].values()))
@@ -133,25 +144,36 @@ def run(harness_binary, enforcer_binary):
             configs = {'cgroup': dict(version=1, trusted_uid=os.geteuid(), observed_kubernetes=dict(
                            pod_uid=root.name[3:], view=str(view), file_view_generation=1)),
                        'session': dict(bootstrap_uid=os.geteuid(), instances=[proof])}
+            if direct:
+                configs['session'] = dict(runtime_uid=restrictions['uid'], carrier_socket=str(endpoint), instances=[proof])
             for name, data in configs.items():
                 path = output / (name + '.json')
                 path.touch(mode=0o600, exist_ok=False)
                 path.write_text(json.dumps(data))
             env = dict(os.environ, AGENTSIGHT_CGROUP_CONFIG=str(output / 'cgroup.json'),
                        AGENTSIGHT_ENFORCER_SOCKET=str(sockets / 'enforcer.sock'),
-                       AGENTSIGHT_SESSION_CONFIG=str(output / 'session.json'),
-                       AGENTSIGHT_SESSION_BOOTSTRAP_FD=str(sender.fileno()))
+                       AGENTSIGHT_SESSION_CONFIG=str(output / 'session.json'))
+            env.pop('AGENTSIGHT_SESSION_BOOTSTRAP_FD', None)
+            if not direct:
+                env['AGENTSIGHT_SESSION_BOOTSTRAP_FD'] = str(sender.fileno())
             def move_holder():
                 (holder_group / 'cgroup.procs').write_text(str(os.getpid()))
 
             # Only the fixture holder's private mount namespace is modified.
+            unmount = 'umount --recursive /sys/fs/cgroup'
+            if direct and not keep_securityfs:
+                unmount += ' && umount /sys/kernel/security'
             holder = subprocess.Popen(['unshare', '--mount', '--propagation', 'private',
-                                       'sh', '-c', 'umount --recursive /sys/fs/cgroup && exec "$1"',
+                                       'sh', '-c', unmount + ' && exec "$1"',
                                        'session-holder', enforcer_binary],
-                                      preexec_fn=move_holder, env=env, pass_fds=(sender.fileno(),), stdout=log, stderr=log)
-            sender.close()
+                                      preexec_fn=move_holder, env=env, pass_fds=() if direct else (sender.fileno(),), stdout=log, stderr=log)
+            if not direct:
+                sender.close()
             first_worker = worker(holder)
             mountinfo = Path(f'/proc/{holder.pid}/mountinfo').read_text()
+            if direct:
+                check('direct_with_securityfs' if keep_securityfs else 'direct_without_securityfs',
+                      (' - securityfs ' in mountinfo) == keep_securityfs)
             check('holder_has_no_cgroupfs_mount', not any(line.split(' - ', 1)[1].split()[0] in ('cgroup', 'cgroup2')
                                                           for line in mountinfo.splitlines()))
             request(dict(command='register_cgroup_target', params={key: target[key] for key in ('kernel_boot_id', 'hierarchy', 'cgroup_id')}),
@@ -167,9 +189,9 @@ def run(harness_binary, enforcer_binary):
                         protections=dict(read=True, ordinary_write=False, delete=False))]))))
             check('container_baseline_ready', baseline['coverage_ready'])
             params = dict(registration_id=registered['registration_id'], instance_key=proof['instance_key'])
-            launcher.settimeout(5)
 
             def relay():
+                launcher.settimeout(5)
                 with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as downstream:
                     downstream.connect(str(sockets / 'carrier.sock'))
                     peer.send(b'{"action":"receive"}')
@@ -194,18 +216,43 @@ def run(harness_binary, enforcer_binary):
                             os.close(fd)
 
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                delivery = executor.submit(relay)
-                try:
-                    instance = session('register_instance', params)
-                finally:
-                    delivery.result(timeout=5)
+            if direct:
+                instance = session('register_instance', params)
+                check('direct_pending_before_delivery', not instance['coverage_ready'])
+                channel = dict(endpoint=str(endpoint), **params)
+                for name, extra in [('same_uid_wrong_process', dict(wrong_process=True)),
+                                    ('exited_connector', dict(stale=True)),
+                                    ('concurrent_delivery', dict(bad_ack='concurrent')),
+                                    ('wrong_registration', dict(bad_ack=dict(registration_id=str(uuid.uuid4())))),
+                                    ('wrong_abi', dict(bad_ack=dict(carrier_abi=2))),
+                                    ('unexpected_ack_field', dict(bad_ack=dict(mapped=True))),
+                                    ('unexpected_ack_fd', dict(bad_ack='fd'))]:
+                    check(name, control(peer, 'probe', **{**channel, **extra}) == {'rejected': True})
+                check('bad_ack_does_not_enable', not session('register_instance', params)['coverage_ready'])
+                if aw_node_module:
+                    channel['node_module'] = str(aw_node_module.resolve())
+                mapped = control(peer, 'direct', **channel)
+                check('direct_aw_mapped', mapped == {'mapped': True}, mapped)
+                if not aw_node_module:
+                    check('no_duplicate_delivery', control(peer, 'probe', **channel) == {'rejected': True})
+            else:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    delivery = executor.submit(relay)
+                    try:
+                        instance = session('register_instance', params)
+                    finally:
+                        delivery.result(timeout=5)
             check('registered_instance_matches_handoff', instance['instance_key'] == proof['instance_key']
                   and instance['registration_id'] == params['registration_id'])
             check('control_registration_has_no_runtime_id', set(instance) ==
                   {'registration_id', 'instance_key', 'carrier_abi', 'coverage_ready'})
             check('startup_probe_uses_unmanaged_file', control(peer, 'read', path=str(view / 'control')).get('value') == 'unrelated')
             instance = session('register_instance', params)
+            # AW closes after sending its ACK. Only the control plane confirms readiness.
+            deadline = time.monotonic() + 3
+            while direct and not instance['coverage_ready'] and time.monotonic() < deadline:
+                time.sleep(.02)
+                instance = session('register_instance', params)
             check('verified_instance_ready', instance['coverage_ready'])
             policy = dict(registration_id=registered['registration_id'], session_key='a',
                           authorization_id=str(uuid.uuid4()), expected_version=0, security_version=1,
@@ -228,6 +275,10 @@ def run(harness_binary, enforcer_binary):
             session('get', {'authorization_id': policy_b['authorization_id']}, expected_error='not_found')
             check('same_thread_can_read_b_after_switch', control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
             check('no_implicit_workspace_isolation', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
+            if aw_node_module:
+                check('node_writer_closed', control(peer, 'stop') == {'closed': True})
+                print(output / 'result.json')
+                return
             control(peer, 'mark', session_key='a')
             os.kill(first_worker, signal.SIGKILL)
             check('replacement_worker', worker(holder, first_worker) != first_worker)
@@ -358,12 +409,44 @@ def run(harness_binary, enforcer_binary):
             check('released_target_cannot_accept_new_session_policy', True)
             print(output / 'result.json')
         finally:
-            sender.close()
-            launcher.close()
+            if not direct:
+                sender.close()
+                launcher.close()
             stop(holder)
             stop(actor)
             stop(inspector)
+            for name in ('enforcer.sock', 'enforcer.sock.holder.lock', 'carrier.sock', 'control.sock'):
+                (sockets / name).unlink(missing_ok=True)
+            if direct:
+                endpoint.unlink(missing_ok=True)
+                endpoint.parent.rmdir()
+            sockets.rmdir()
+            # The namespace init can exit before the kernel reaps its last descendant.
+            deadline = time.monotonic() + 3
+            for directory in (group, holder_group, root):
+                while True:
+                    try:
+                        directory.rmdir()
+                        break
+                    except OSError as error:
+                        if error.errno != errno.EBUSY or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(.05)
 
 
 if __name__ == '__main__':
-    run(*[str(Path(path).resolve()) for path in sys.argv[1:]])
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('harness', type=Path)
+    parser.add_argument('enforcer', type=Path)
+    parser.add_argument('--direct', action='store_true')
+    parser.add_argument('--keep-securityfs', action='store_true',
+                        help='Keep securityfs visible for an isolated ActPlane PID backend')
+    sdk = parser.add_mutually_exclusive_group()
+    sdk.add_argument('--aw-python-src', type=Path, help='Path to the upstream AW sdk/python/src')
+    sdk.add_argument('--aw-node-module', type=Path, help='Run the Node smoke test with built tid-carrier.mjs')
+    options = parser.parse_args()
+    if (options.aw_python_src or options.aw_node_module or options.keep_securityfs) and not options.direct:
+        parser.error('SDK and mount options require --direct')
+    run(str(options.harness.resolve()), str(options.enforcer.resolve()), options.direct,
+        options.aw_python_src, options.aw_node_module, options.keep_securityfs)

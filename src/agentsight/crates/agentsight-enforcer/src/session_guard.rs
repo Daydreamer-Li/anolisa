@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 mod audit;
 mod bootstrap;
+mod carrier;
 mod identity;
 mod proof;
 mod registration;
@@ -50,10 +51,15 @@ pub struct NativeSessionKernel {
     staged_files: Vec<File>,
     audit: SessionAuditCollector,
     bootstrap: Option<crate::cgroup_object_channel::CgroupObjectChannel>,
+    listener: Option<carrier::Listener>,
 }
 impl NativeSessionKernel {
     /// 只加载候选模块；全部必要文件/任务 hooks 成功后返回。
     pub fn load(proofs: Vec<SessionInstanceProof>) -> Result<Self, RemoteError> {
+        Self::load_guard(proofs, false)
+    }
+
+    fn load_guard(proofs: Vec<SessionInstanceProof>, direct: bool) -> Result<Self, RemoteError> {
         if std::env::consts::ARCH != "x86_64" {
             return Err(failure(
                 "unsupported_environment",
@@ -63,9 +69,14 @@ impl NativeSessionKernel {
         if proofs.len() > MAX_SESSION_INSTANCES {
             return Err(failure("capacity_exceeded", "session instance proofs"));
         }
-        let active = std::fs::read_to_string("/sys/kernel/security/lsm").map_err(kernel_error)?;
-        if !active.trim().split(',').any(|value| value == "bpf") {
-            return Err(failure("unsupported_environment", "BPF-LSM inactive"));
+        if direct {
+            crate::cgroup_file_guard::verify_observed_lsm().map_err(kernel_error)?;
+        } else {
+            let active =
+                std::fs::read_to_string("/sys/kernel/security/lsm").map_err(kernel_error)?;
+            if !active.trim().split(',').any(|value| value == "bpf") {
+                return Err(failure("unsupported_environment", "BPF-LSM inactive"));
+            }
         }
         let mut source: HashMap<Uuid, SessionInstanceProof> = HashMap::new();
         for proof in proofs {
@@ -92,17 +103,21 @@ impl NativeSessionKernel {
                 ));
             }
         }
-        let mut object = ObjectBuilder::default()
+        let mut open = ObjectBuilder::default()
             .open_memory(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/cgroup_session_guard.bpf.o"
             )))
-            .map_err(kernel_error)?
-            .load()
             .map_err(kernel_error)?;
+        open.prog_mut("session_peer")
+            .ok_or_else(|| failure("internal_error", "carrier peer hook missing"))?
+            .set_autoload(direct)
+            .map_err(kernel_error)?;
+        let mut object = open.load().map_err(kernel_error)?;
         let mut maps = HashMap::new();
         for (name, key, value) in [
             ("carriers", 4, 4),
+            ("carrier_peer", 4, 24),
             ("session_roots", 4, 16),
             ("runtime_instances", 16, 24),
             ("observed_instances", 4, 8),
@@ -136,6 +151,15 @@ impl NativeSessionKernel {
                 .ok_or_else(|| failure("internal_error", "audit map missing"))?,
         )?;
         let mut links = Vec::new();
+        if direct {
+            links.push(
+                object
+                    .prog_mut("session_peer")
+                    .ok_or_else(|| failure("internal_error", "carrier peer hook missing"))?
+                    .attach_lsm()
+                    .map_err(kernel_error)?,
+            );
+        }
         for name in [
             "session_open",
             "session_permission",
@@ -188,6 +212,7 @@ impl NativeSessionKernel {
             staged_files: Vec::new(),
             audit,
             bootstrap: None,
+            listener: None,
         })
     }
     /// 受信启动器补充实例证明，不能替换已配置对象或改变同一根的受管范围。
@@ -239,7 +264,7 @@ impl NativeSessionKernel {
             .carrier
             .as_fd())
     }
-    /// 交接时核对 Map ID；只由可信启动器在接收端验证成功后调用。
+    /// Enable the carrier only after verifying the handoff and matching the offered Map ID.
     pub fn confirm_delegation(
         &mut self,
         registration_id: Uuid,
@@ -331,6 +356,13 @@ impl NativeSessionKernel {
     }
 }
 impl SessionKernel for NativeSessionKernel {
+    fn poll_carrier(&mut self, live: &dyn Fn(Uuid) -> bool) {
+        if let Some(mut listener) = self.listener.take() {
+            listener.poll(self, live);
+            self.listener = Some(listener);
+        }
+    }
+
     fn take_audit(&mut self) -> Result<Vec<SessionAuditEvent>, RemoteError> {
         let mut events = Vec::new();
         for raw in self.audit.take()? {

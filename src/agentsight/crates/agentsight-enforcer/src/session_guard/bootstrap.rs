@@ -1,4 +1,4 @@
-//! 候选启动交接只使用私有配置和启动器预先交付的连接，不新增公开监听入口。
+//! Select exactly one carrier transport from the private deployment configuration.
 use super::{NativeSessionKernel, SessionInstanceProof, kernel_error};
 use crate::cgroup_object_channel::CgroupObjectChannel;
 use crate::session_control::{SessionKernel, failure};
@@ -12,10 +12,17 @@ use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Deployment {
-    instances: Vec<SessionInstanceProof>,
-    bootstrap_uid: u32,
+#[serde(deny_unknown_fields, untagged)]
+enum Deployment {
+    Direct {
+        instances: Vec<SessionInstanceProof>,
+        runtime_uid: u32,
+        carrier_socket: std::path::PathBuf,
+    },
+    Fixture {
+        instances: Vec<SessionInstanceProof>,
+        bootstrap_uid: u32,
+    },
 }
 
 /// 接收者须核对实例、namespace 和 Map 对象后确认，不以连接成功代替交付。
@@ -28,9 +35,8 @@ struct Acknowledgement {
 }
 
 impl NativeSessionKernel {
-    /// 显式候选启动入口；缺省完全不创建 Session 执行面。
-    ///
-    /// 配置必须由持有者本人拥有且私有；bootstrap FD 由可信启动器交付，不能来自普通 UDS 请求。
+    /// Enable the configured private listener or the preconnected test fixture.
+    /// Omitting both environment variables leaves the session guard disabled.
     pub fn from_deployment_env() -> Result<Option<Self>, RemoteError> {
         let config = std::env::var_os("AGENTSIGHT_SESSION_CONFIG");
         let fd = std::env::var_os("AGENTSIGHT_SESSION_BOOTSTRAP_FD");
@@ -43,11 +49,6 @@ impl NativeSessionKernel {
                 "session bootstrap requires private instance configuration",
             )
         })?;
-        let fd: i32 = fd
-            .and_then(|value| value.into_string().ok())
-            .and_then(|value| value.parse().ok())
-            .filter(|fd| *fd >= 4)
-            .ok_or_else(|| failure("invalid_request", "dedicated bootstrap FD >=4 required"))?;
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -77,7 +78,35 @@ impl NativeSessionKernel {
             ));
         }
         let deployment: Deployment = serde_json::from_slice(&bytes).map_err(kernel_error)?;
-        if deployment.instances.is_empty() {
+        let (instances, bootstrap_uid) = match deployment {
+            Deployment::Direct {
+                instances,
+                runtime_uid,
+                carrier_socket,
+            } => {
+                if fd.is_some() || instances.is_empty() {
+                    return Err(failure(
+                        "invalid_request",
+                        "direct carrier requires trusted instances and no bootstrap FD",
+                    ));
+                }
+                let mut kernel = Self::load_guard(instances, true)?;
+                kernel.verify_peer_hook()?;
+                kernel.listener =
+                    Some(super::carrier::Listener::bind(carrier_socket, runtime_uid)?);
+                return Ok(Some(kernel));
+            }
+            Deployment::Fixture {
+                instances,
+                bootstrap_uid,
+            } => (instances, bootstrap_uid),
+        };
+        let fd: i32 = fd
+            .and_then(|value| value.into_string().ok())
+            .and_then(|value| value.parse().ok())
+            .filter(|fd| *fd >= 4)
+            .ok_or_else(|| failure("invalid_request", "dedicated bootstrap FD >=4 required"))?;
+        if instances.is_empty() {
             return Err(failure(
                 "invalid_request",
                 "session configuration has no instances",
@@ -90,15 +119,13 @@ impl NativeSessionKernel {
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             return Err(kernel_error(std::io::Error::last_os_error()));
         }
-        let channel = CgroupObjectChannel::from_connected(
-            unsafe { OwnedFd::from_raw_fd(fd) },
-            deployment.bootstrap_uid,
-        )
-        .map_err(kernel_error)?;
+        let channel =
+            CgroupObjectChannel::from_connected(unsafe { OwnedFd::from_raw_fd(fd) }, bootstrap_uid)
+                .map_err(kernel_error)?;
         channel
             .set_timeout(Duration::from_secs(1))
             .map_err(kernel_error)?;
-        let mut kernel = Self::load(deployment.instances)?;
+        let mut kernel = Self::load(instances)?;
         kernel.bootstrap = Some(channel);
         Ok(Some(kernel))
     }

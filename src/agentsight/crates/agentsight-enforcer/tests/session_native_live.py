@@ -111,6 +111,61 @@ def restrict_carrier_peer():
             'bpf_errno': bpf_errno}
 
 
+def direct_probe(endpoint, registration_id, bad_ack=None, stale=False):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+        client.settimeout(3)
+        if stale:
+            # Keep a socket opened by another process after that process exits.
+            connector = os.fork()
+            if not connector:
+                try:
+                    client.connect(endpoint)
+                    os._exit(0)
+                except OSError:
+                    os._exit(1)
+            _, status = os.waitpid(connector, 0)
+            assert status == 0
+        else:
+            client.connect(endpoint)
+        data, ancillary, flags, _ = client.recvmsg(4096, socket.CMSG_SPACE(4), socket.MSG_CMSG_CLOEXEC)
+        fds = array.array('i')
+        for level, kind, value in ancillary:
+            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                fds.frombytes(value)
+        try:
+            assert not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+            if not bad_ack:
+                return not data and not ancillary
+            assert len(fds) == 1 and json.loads(data)[:3] == [3, 1024, 64]
+            assert json.loads(data)[3]['registration_id'] == registration_id
+            ack = dict(registration_id=registration_id, carrier_abi=CARRIER_ABI)
+            if bad_ack == 'concurrent':
+                return direct_probe(endpoint, registration_id)
+            if bad_ack == 'fd':
+                client.sendmsg([json.dumps(ack).encode()], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)])
+            else:
+                client.send(json.dumps({**ack, **bad_ack}).encode())
+            return client.recv(4096) == b''
+        finally:
+            for fd in fds:
+                os.close(fd)
+
+
+class DirectMarker:
+    def __init__(self, endpoint, registration_id, instance_key):
+        from aw_sdk.sight_session_writer import SightSessionWriter
+        self.writer = SightSessionWriter.connect(
+            endpoint, peer_uid=0, registration_id=registration_id,
+            instance_key=instance_key, aw_instance_id='fixture-runtime',
+        )
+
+    def write(self, key, partial=False, foreign=False):
+        from aw_sdk.sight_session_writer import SessionKeyIdentity
+        assert not partial and not foreign
+        published = self.writer(SessionKeyIdentity('fixture-runtime', key) if key else None)
+        assert published
+
+
 def actor(root, run, restricted=False):
     # 只将此夹具进程纳入随机业务根，不修改其他进程或业务权限。
     (Path(root) / 'tasks').write_text(str(os.getpid()))
@@ -139,7 +194,29 @@ def actor(root, run, restricted=False):
         result = {}
         try:
             operation = request['action']
-            if operation == 'receive':
+            if operation == 'direct':
+                if request.get('node_module'):
+                    # Exec preserves the registered process identity and seccomp restrictions.
+                    connection.setblocking(True)
+                    connection.set_inheritable(True)
+                    os.execvp('node', ['node', str(Path(__file__).with_name('session_node_live.mjs')),
+                                       str(connection.fileno()), json.dumps(request)])
+                marker = DirectMarker(request['endpoint'], request['registration_id'], request['instance_key'])
+                result = {'mapped': True}
+            elif operation == 'probe':
+                args = request['endpoint'], request['registration_id']
+                if request.get('wrong_process'):
+                    child = os.fork()
+                    if not child:
+                        try:
+                            os._exit(0 if direct_probe(*args) else 1)
+                        except BaseException:
+                            os._exit(2)
+                    result = {'rejected': os.waitpid(child, 0)[1] == 0}
+                else:
+                    result = {'rejected': direct_probe(*args, request.get('bad_ack', False),
+                                                       request.get('stale', False))}
+            elif operation == 'receive':
                 delegated, _ = carrier.accept()
                 raw, ancillary, flags, _ = delegated.recvmsg(4096, socket.CMSG_SPACE(4), socket.MSG_CMSG_CLOEXEC)
                 fds = array.array('i')

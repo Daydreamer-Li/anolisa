@@ -1,6 +1,42 @@
 // SPDX-License-Identifier: GPL-2.0
 // 独立候选模块使未启用会话的容器与旧 pinned ABI 保持原样。
 #include "session_guard.h"
+
+// Only a synchronous SO_PEERCRED query by the holder may resolve an accepted
+// socket. The peer PID number visible to the holder can be zero across PID namespaces.
+struct carrier_query { __u64 ns_dev, ns_ino; __u32 tid, instance; };
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct carrier_query); } carrier_peer SEC(".maps");
+
+SEC("lsm/socket_getsockopt")
+int BPF_PROG(session_peer, struct socket *sock, int level, int optname, int ret)
+{
+    if (ret || level != 1 || optname != 17) return ret; // SOL_SOCKET, SO_PEERCRED on x86_64
+    __u32 zero = 0;
+    struct carrier_query *query = bpf_map_lookup_elem(&carrier_peer, &zero);
+    struct bpf_pidns_info info = {};
+    if (!query || !query->tid ||
+        bpf_get_ns_current_pid_tgid(query->ns_dev, query->ns_ino, &info, sizeof(info)) ||
+        info.pid != query->tid) return ret;
+    query->tid = 0;
+
+    // sk_peer_pid retains the connecting process's struct pid across PID reuse.
+    struct pid *pid = BPF_CORE_READ(sock, sk, sk_peer_pid);
+    struct hlist_node *node = pid ? BPF_CORE_READ(pid, tasks[0].first) : NULL;
+    if (!node) return ret;
+    struct task_struct *leader = NULL;
+    __u32 offset = __builtin_preserve_field_info(leader->pid_links[0], 0);
+    leader = (void *)((char *)node - offset);
+    if (BPF_CORE_READ(leader, thread_pid) != pid || BPF_CORE_READ(leader, group_leader) != leader)
+        return ret;
+    struct instance_key key = { .start = BPF_CORE_READ(leader, start_boottime), .tgid = BPF_CORE_READ(leader, tgid) };
+    struct instance_value *instance = bpf_map_lookup_elem(&runtime_instances, &key);
+    if (!instance || !local_task_pid(leader, instance) || instance->domain != session_domain(leader))
+        return ret;
+    if (BPF_CORE_READ(leader, thread_pid) == pid && BPF_CORE_READ(leader, signal, live.counter) > 0)
+        query->instance = instance->instance;
+    return ret;
+}
+
 static __always_inline int session_file(struct file *file, __u32 operation)
 {
     struct dentry *entry = BPF_CORE_READ(file, f_path.dentry);
