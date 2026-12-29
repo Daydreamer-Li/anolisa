@@ -2,7 +2,19 @@
 
 同一业务容器里的一个 AW Runtime 可以承载多个会话。**ActPlane 的持有进程（holder）通过 Unix socket 直接向 AW 交付线程标记表的文件描述符（FD），整个 Runtime 只领取一次，无需独立启动器。** 业务侧给出会话 ID，AW 标记实际执行线程，SecCore 按需给每个会话下发文件禁止规则。
 
-> 本文是接口预览。示例对应 [ActPlane 代码 aae1ef9f32](https://github.com/Daydreamer-Li/anolisa/tree/aae1ef9f32ab1e52574cc56be548721c0460c400/src/agentsight)（[PR #17402](https://github.com/agentic-os-org/ANOLISA/pull/17402)）与 [AW SDK d87717a3e3](https://github.com/agentic-os-org/ANOLISA/tree/d87717a3e3472343be104f551e49719e1b7a74cb/src/aw/sdk)。本分支仅同步说明，复验请取上述版本的代码。Session 功能默认关闭。
+> 本文是接口预览。示例对应 [ActPlane 代码 976a017f91](https://github.com/Daydreamer-Li/anolisa/tree/976a017f918aa6a570d17863f8d2b7a49341f87c/src/agentsight)（[PR #17402](https://github.com/agentic-os-org/ANOLISA/pull/17402)）与 [AW SDK d87717a3e3](https://github.com/agentic-os-org/ANOLISA/tree/d87717a3e3472343be104f551e49719e1b7a74cb/src/aw/sdk)。本分支仅同步说明，复验请取上述版本的代码。
+
+## 启用开关与旧版升级
+
+**已有 Session 预览部署升级时，请在 ActPlane holder 上显式设置 `AGENTSIGHT_SESSION_ENABLED=1`。** 仅沿用旧版的配置路径或预连接 FD 会让会话防护保持关闭。只使用 PID 或 cgroup 基线防护的部署无需改动。
+
+| holder 的 `AGENTSIGHT_SESSION_ENABLED` | 启动行为 |
+| --- | --- |
+| 未设置、空字符串、`0`、`false` | 默认关闭 Session。若统一注入了 `AGENTSIGHT_SESSION_CONFIG` 或 `AGENTSIGHT_SESSION_BOOTSTRAP_FD`，记录警告并忽略这两项。原有 PID 和 cgroup 配置仍分别校验 |
+| `1`、`true` | 开启 Session。要求构建包含 `cgroup-session-guard`，并提供有效的容器和会话配置。条件不满足时启动失败，不回退到仅提供 PID 防护的服务 |
+| 其他非空值 | 开关值无效，拒绝启动。布尔值使用小写 |
+
+开关由部署方在启动时设置。AW 和 SecCore 无需传递这个开关，Unix socket 报文、控制协议 v5 和载体 ABI v3 均不变。升级时先暂停受保护任务，更新 holder 启动配置并重启，再按下方时序重新登记、交付 FD、恢复策略和确认就绪。
 
 ## 三方职责与标识
 
@@ -146,7 +158,14 @@ holder 发出首包后等待确认的期限为 2 秒。收到确认时会再次�
 {"protocol_version":5,"request_id":"00000000-0000-4000-8000-000000000001","command":{"command":"cgroup","params":{"operation":{"command":"session","params":{"command":"get_capabilities"}}}}}
 ```
 
-响应校验 `protocol_version=5`、`request_id`、`result.Ok.response == "cgroup"`、`result.Ok.data.response == "session"`，再读取 `result.Ok.data.data` 内的 `{response,data}`。失败读 `result.Err.code/message`，不解析诊断文字。默认未启用时返回 `file_syscalls=false`、`shell_inheritance=false`，不能回退旧 PID 接口。启用后的能力位也不替代实例或授权回执。
+响应校验 `protocol_version=5`、`request_id`、`result.Ok.response == "cgroup"`、`result.Ok.data.response == "session"`，再读取 `result.Ok.data.data` 内的 `{response,data}`。失败读 `result.Err.code/message`，不解析诊断文字。守护进程的 `health` 成功只说明后端可用。SecCore 还需确认此查询返回 `response=capabilities`，并读取对应的 `data`。
+
+| cgroup holder 的会话能力回执 | SecCore 与 AW 的动作 |
+| --- | --- |
+| `file_syscalls=false`、`shell_inheritance=false`，`gaps` 包含 `session_execution_disabled` | Session 关闭。其他会话命令返回 `unsupported_environment`。需要会话隔离的任务继续暂停，检查 holder 的开关和构建特性。普通 cgroup 基线仍独立生效 |
+| `carrier_abi=3`、`file_syscalls=true`、`shell_inheritance=true` | 可开始实例登记。SecCore 仍需等实例就绪，并对有策略的会话逐一核对策略回执后再允许 AW 执行 |
+
+能力查询失败或能力不满足任务要求时，不得通过旧 PID 接口代替会话隔离。
 
 ### 登记业务容器和 Runtime
 
@@ -325,7 +344,7 @@ A 生效后的成功载荷如下，仅展示 `result.Ok.data.data`。SecCore 应
 
 - 撤销后核对 `state=revoked`。撤销只影响 A，同一授权或会话键不能重新激活。先停止派发、结束依赖父登记的会话，再解除容器策略和释放登记。
 - `get_audit` 按返回的 `next_sequence` 续读，最近保留 128 条拒绝事件。出现 `history_lost` 时记录缺口并核对 `oldest_sequence`。检查 `audit_ready`、`read_errors` 和 `kernel_errors`，不要把审计异常解释为策略未生效，也不能把空页当成所有访问都获准。
-- 事件使用发生时的 `security_version`，时间戳 `timestamp_ns` 为十进制字符串。无法关联时 `registration_id`、`authorization_id`、`session_key` 可能为空。完整字段见[控制协议类型](https://github.com/Daydreamer-Li/anolisa/blob/aae1ef9f32ab1e52574cc56be548721c0460c400/src/agentsight/crates/enforcement-protocol/src/session_control.rs)。
+- 事件使用发生时的 `security_version`，时间戳 `timestamp_ns` 为十进制字符串。无法关联时 `registration_id`、`authorization_id`、`session_key` 可能为空。完整字段见[控制协议类型](https://github.com/Daydreamer-Li/anolisa/blob/976a017f918aa6a570d17863f8d2b7a49341f87c/src/agentsight/crates/enforcement-protocol/src/session_control.rs)。
 
 ### 失败时由谁处理
 
@@ -372,6 +391,15 @@ cargo build --release --locked -p agentsight-enforcer --bin agentsight-enforcer 
   --no-default-features --features actplane,cgroup-session-guard
 ```
 
+直连模式下，以下是 holder 进程的环境变量示例。将两个文件路径替换为实际的私有配置路径。若部署模板统一注入了 `AGENTSIGHT_SESSION_BOOTSTRAP_FD`，直连启用前须移除该变量，留空也会被视为已设置。
+
+```bash
+export AGENTSIGHT_SESSION_ENABLED=1
+export AGENTSIGHT_CGROUP_CONFIG=/etc/agentsight/cgroup.json
+export AGENTSIGHT_SESSION_CONFIG=/etc/agentsight/session.json
+unset AGENTSIGHT_SESSION_BOOTSTRAP_FD
+```
+
 容器侧使用 [cgroup 文件防护接口](cgroup-file-protection-interface_zh.md) 的 `AGENTSIGHT_CGROUP_CONFIG`，提供 `observed_kubernetes`、可信 Pod 和业务文件视图。当前联调使用 cgroup v1 memory。holder 无需挂载业务 cgroupfs，仍需能解析业务文件对象。
 
 将 `AGENTSIGHT_SESSION_CONFIG` 指向 holder 所有的私有普通文件，建议权限 `0600`，单硬链接，最大 128 KiB。直连配置如下，示例值要替换为实际值。
@@ -395,15 +423,18 @@ cargo build --release --locked -p agentsight-enforcer --bin agentsight-enforcer 
 ```
 
 - `runtime_uid` 是 holder 需要核验的连接方 UID。AW 配置的 `peer_uid` 或 `peerUid` 则指向监听方。两端均从可信配置取值。
-- [实例证明字段](https://github.com/Daydreamer-Li/anolisa/blob/aae1ef9f32ab1e52574cc56be548721c0460c400/src/agentsight/crates/agentsight-enforcer/src/session_guard/proof.rs)由部署侧提供。`kernel_pid` 使用初始 PID namespace 的 TGID，`start_boottime_ns` 使用内核原始启动纳秒。不能将 `/proc/<pid>/stat` 的 tick 换算后填入。目录使用业务视图内的绝对路径，不能是根目录、重复或相互包含。
+- [实例证明字段](https://github.com/Daydreamer-Li/anolisa/blob/976a017f918aa6a570d17863f8d2b7a49341f87c/src/agentsight/crates/agentsight-enforcer/src/session_guard/proof.rs)由部署侧提供。`kernel_pid` 使用初始 PID namespace 的 TGID，`start_boottime_ns` 使用内核原始启动纳秒。不能将 `/proc/<pid>/stat` 的 tick 换算后填入。目录使用业务视图内的绝对路径，不能是根目录、重复或相互包含。
 - 只向业务侧共享载体 socket 所在目录，可只读挂载并允许遍历。目录归 holder 所有，组和其他用户不可写。holder 拒绝覆盖同名节点。控制 socket 和实例证明留在私有目录。
 - 直连模式不设置 `AGENTSIGHT_SESSION_BOOTSTRAP_FD` 或 `bootstrap_uid`。这两个参数属于旧的预连接测试模式。两种模式互斥。
 - 直连启动会实际验证 `file_open` 和 `socket_getsockopt` 的 BPF LSM 回调。任一回调缺失就停止启动。Agent 不需要调用 `bpf()` 或获得 eBPF 权限。
 
 ### 联调结果
 
-- 在 Linux `5.10.134-19.2.an8.x86_64`、cgroup v1 上，本文引用版本的内核组件通过 38 项检查，预连接夹具通过 65 项，主干 AW SDK（联调提交 `829d339c45`，与本文引用版本的 SDK 内容一致）的 Python 直连通过 77 项，Node.js SDK 直连通过 31 项。holder 不挂载 cgroupfs，非特权 AW 进程接收真实 Map。验证包括错误进程、错误确认、重复领取、A/B 切换、容器基线和共享映射写权限检查。
-- [联调程序](https://github.com/Daydreamer-Li/anolisa/blob/aae1ef9f32ab1e52574cc56be548721c0460c400/src/agentsight/crates/agentsight-enforcer/tests/session_holder_live.py) 提供进程证明并模拟 SecCore。**生产侧仍需落实可信进程证明的来源，以及 AW 和 SecCore 如何在任务派发前同步就绪结果。** 业务会话 ID 无法单独解决这两项。
+- **开关兼容性。** 在 Linux x86_64 上，未设置或关闭开关时，注入无效的会话路径和预连接 FD 后，PID 防护和纯 cgroup 防护均通过回归。显式开启且缺少构建能力或必要配置时，进程按预期退出。
+- **文件描述符限制。** 在测试机上将 `RLIMIT_NOFILE` 设为 24 时，真实 ActPlane 后端在创建 BPF Map 时报告 `Too many open files`。开关改动前后均可复现。此时先核对服务进程的文件描述符上限，不能据此推算最低可用值。下文的 ACS 锁定内存限额属于另一项资源限制。
+
+- 在 Linux `5.10.134-19.2.an8.x86_64`、cgroup v1 上，本文引用版本的内核组件通过 38 项检查，预连接夹具通过 65 项，主干 AW SDK的 Python 直连通过 77 项，Node.js SDK 直连通过 31 项。holder 不挂载 cgroupfs，非特权 AW 进程接收真实 Map。验证包括错误进程、错误确认、重复领取、A/B 切换、容器基线和共享映射写权限检查。
+- [联调程序](https://github.com/Daydreamer-Li/anolisa/blob/976a017f918aa6a570d17863f8d2b7a49341f87c/src/agentsight/crates/agentsight-enforcer/tests/session_holder_live.py) 提供进程证明并模拟 SecCore。**生产侧仍需落实可信进程证明的来源，以及 AW 和 SecCore 如何在任务派发前同步就绪结果。** 业务会话 ID 无法单独解决这两项。
 - **ACS 传输验证**　在 `5.10.134-18.0.15.lifsea8.x86_64` 的隔离 Pod 中保持 `shareProcessNamespace=false`，使用独立 C 探针。持有端有 BPF 和 PERFMON 能力、锁定内存限额为 64 KiB 时，`memfd` 交付成功，创建 BPF Map 返回 `EPERM`。测试时为持有端加 SYS_RESOURCE 并将进程限额调至 64 MiB 后，非特权接收方通过只读挂载连接，收到真实的 1024 × 64 字节可映射 ARRAY，完成共享写入、持有端读回和确认。未测定最低限额。
 - **ACS 钩子验证**　同一探针在 ACS 成功加载并挂接两个 LSM 程序，实际打开文件和查询 `SO_PEERCRED` 后，`file_open` 与 `socket_getsockopt` 回调计数均为 0。对照 Linux 主机两者均为 1。该 ACS 环境尚不能验证连接身份和文件判权，需平台启用并验证这两个钩子。
 
